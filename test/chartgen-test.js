@@ -116,7 +116,30 @@ function patternStats(notes) {
     prev = n;
   }
   return { leftPct: 100 * left / Math.max(1, notes.length), repPct: 100 * rep / Math.max(1, notes.length),
-    fastSamePct: fast ? 100 * fastSame / fast : 0, maxFastRun: maxRun, lanes: lanes };
+    fastSamePct: fast ? 100 * fastSame / fast : 0, maxFastRun: maxRun, lanes: lanes, maxSingleRun: singleHandRun(notes) };
+}
+
+// Longest run of consecutive single (non-chord) notes on one hand, at any speed.
+// A chord ends the run; notes played while a hold on the other hand is active
+// (until hold end + 0.08 s, the generator's hold-hand window) are forced to that
+// hand by the hold rule and are exempt (they also end the run).
+function singleHandRun(notes) {
+  var run = 0, maxRun = 0, prevHand = -1, holdHand = -1, holdEnd = -1, i = 0;
+  while (i < notes.length) {
+    var j = i;
+    while (j < notes.length && Math.abs(notes[j].t - notes[i].t) < 0.001) j++;
+    var t = notes[i].t;
+    if (j - i > 1) { run = 0; prevHand = -1; }
+    else if (holdHand >= 0 && t < holdEnd + 0.08 && hand(notes[i].lane) !== holdHand) { run = 0; prevHand = -1; }
+    else {
+      var h = hand(notes[i].lane);
+      if (h === prevHand) run++; else { run = 1; prevHand = h; }
+      if (run > maxRun) maxRun = run;
+    }
+    for (var k = i; k < j; k++) if (notes[k].type === 'hold') { holdHand = hand(notes[k].lane); holdEnd = notes[k].t + notes[k].dur; }
+    i = j;
+  }
+  return maxRun;
 }
 
 function pad(s, n) { s = String(s); while (s.length < n) s += ' '; return s; }
@@ -188,6 +211,8 @@ tracks.forEach(function (tk) {
     check(c.level >= LEVEL[d][0] && c.level <= LEVEL[d][1], tk.name + ' ' + d + ': level ' + c.level);
     var ps = patternStats(notes);
     check(ps.leftPct > 30 && ps.leftPct < 70, tk.name + ' ' + d + ': hand balance ' + ps.leftPct.toFixed(0) + '% left');
+    check(ps.leftPct >= 44 && ps.leftPct <= 56, tk.name + ' ' + d + ': left-hand share ' + ps.leftPct.toFixed(1) + '% in 44..56');
+    if (d === 'hard' || d === 'expert') check(ps.maxSingleRun <= 3, tk.name + ' ' + d + ': max same-hand single-note run ' + ps.maxSingleRun + ' <= 3');
     check(Math.min.apply(null, ps.lanes) > 0.04 * notes.length, tk.name + ' ' + d + ': every lane used (' + ps.lanes.join(',') + ')');
     rows.push({
       track: tk.name, diff: d, bpm: A.bpm, trueBpm: T.bpm, ph: ph * 1000, n: notes.length, dens: dens, lim: inf.limited,
@@ -232,6 +257,86 @@ tracks.forEach(function (tk) {
   var it = core.analyzeIter(T.x, SR, {}), r, steps = 0;
   while (!(r = it.next()).done) steps++;
   check(JSON.stringify(r.value) === a, 'analyzeIter stepping identical (' + steps + ' steps)');
+})();
+
+// ---------------------------------------------------------------- manual BPM override
+(function () {
+  console.log('Manual BPM override');
+  var TA = S.trackA(SR, 60, 5), TB = S.trackB(SR, 45, 6), TD = S.trackD(SR);
+  function chartsValid(a, dur, label) {
+    DIFFS.forEach(function (d) {
+      var e1 = validate(a.charts[d], dur), e2 = core.validateChart(a.charts[d], dur);
+      check(e1.length === 0 && e2.length === 0, label + ' ' + d + ': charts valid (' + e1.concat(e2).slice(0, 3).join('; ') + ')');
+    });
+  }
+  // beat grid of the analysis lands on the true beats (period = finer of the two tempi)
+  function gridPhaseMs(a, T) {
+    var P = 60 / Math.max(a.bpm, T.bpm);
+    return (((a.offset - T.t0) % P + P * 1.5) % P - P / 2) * 1000;
+  }
+  var autoA = core.analyze(TA.x, SR), autoJA = JSON.stringify(autoA);
+  var autoB = core.analyze(TB.x, SR);
+  var autoD = core.analyze(TD.x, SR);
+  check(Math.abs(autoA.bpm - 120) / 120 < 0.02 && autoA.bpmAuto === autoA.bpm, 'no override: bpmAuto === bpm (' + autoA.bpmAuto + ')');
+  check(autoB.bpmAuto === autoB.bpm && autoD.bpmAuto === autoD.bpm, 'no override: bpmAuto === bpm on other tracks');
+
+  var cases = [
+    { T: TA, auto: autoA, bpm: 240, name: '120 track, bpm 240 (x2)' },
+    { T: TA, auto: autoA, bpm: 60, name: '120 track, bpm 60 (/2, below 70)' },
+    { T: TB, auto: autoB, bpm: 87, name: '174 track, bpm 87 (/2)' },
+    { T: TD, auto: autoD, bpm: 256, name: '128 track, bpm 256 (x2)' }
+  ];
+  cases.forEach(function (c) {
+    var dur = c.T.x.length / SR;
+    var a = core.analyze(c.T.x, SR, { bpm: c.bpm });
+    check(Math.abs(a.bpm - c.bpm) / c.bpm <= 0.005, c.name + ': analysis.bpm ' + a.bpm + ' within 0.5%');
+    check(a.bpmAuto === c.auto.bpm, c.name + ': bpmAuto ' + a.bpmAuto + ' === auto bpm ' + c.auto.bpm);
+    var ph = gridPhaseMs(a, c.T);
+    check(Math.abs(ph) < 15, c.name + ': grid on true beats (' + ph.toFixed(1) + 'ms)');
+    check(a.offset >= 0 && a.offset < 60 / a.bpm + 1e-6, c.name + ': offset in [0, beat)');
+    check(a.previewStart >= 0 && a.previewStart <= Math.max(0, dur - 15) + 0.01, c.name + ': previewStart range');
+    chartsValid(a, dur, c.name);
+    var lp = DIFFS.map(function (d) { return patternStats(a.charts[d].notes); });
+    check(lp.every(function (q) { return q.leftPct >= 44 && q.leftPct <= 56; }), c.name + ': left-hand share in 44..56 (' + lp.map(function (q) { return q.leftPct.toFixed(1); }).join('/') + ')');
+    check(lp[2].maxSingleRun <= 3 && lp[3].maxSingleRun <= 3, c.name + ': hard/expert same-hand single run <= 3 (' + lp[2].maxSingleRun + '/' + lp[3].maxSingleRun + ')');
+    var a2 = core.analyze(c.T.x, SR, { bpm: c.bpm });
+    check(JSON.stringify(a) === JSON.stringify(a2), c.name + ': deterministic');
+    check(JSON.stringify(a.charts) !== JSON.stringify(c.auto.charts), c.name + ': charts follow the new grid (differ from auto)');
+  });
+
+  // rounded / slightly wrong requests are refined towards the true tempo (period may move <= 0.5 %)
+  [[TA, 120.03, 120], [TA, 119.5, 120], [TB, 174.5, 174], [TD, 128.03, 128], [TD, 127.5, 128]].forEach(function (c) {
+    var a = core.analyze(c[0].x, SR, { bpm: c[1] });
+    check(Math.abs(a.bpm - c[1]) / c[1] <= 0.005 + 1e-9, 'request ' + c[1] + ': bpm ' + a.bpm + ' within 0.5% of request');
+    check(Math.abs(a.bpm - c[2]) < 0.1, 'request ' + c[1] + ': refined to true ' + c[2] + ' within 0.1 BPM (' + a.bpm + ')');
+    var ph = gridPhaseMs(a, c[0]);
+    check(Math.abs(ph) < 15, 'request ' + c[1] + ': phase error ' + ph.toFixed(1) + 'ms');
+  });
+
+  // range boundaries 40 and 300 are accepted
+  [40, 300].forEach(function (b) {
+    var a = core.analyze(TA.x, SR, { bpm: b });
+    check(Math.abs(a.bpm - b) / b <= 0.005, 'boundary bpm ' + b + ' accepted (' + a.bpm + ')');
+    chartsValid(a, TA.x.length / SR, 'boundary bpm ' + b);
+  });
+
+  // invalid values are ignored: identical output to no override
+  [0, -5, 1000, NaN, 'abc', null, undefined, Infinity, 39.99, 300.01, '128'].forEach(function (v) {
+    var j = JSON.stringify(core.analyze(TA.x, SR, { bpm: v }));
+    check(j === autoJA, 'invalid bpm ' + String(typeof v === 'string' ? "'" + v + "'" : v) + ' ignored (identical to auto)');
+  });
+
+  // worker-source factory and analyzeIter stepping honour the override identically
+  var ref = JSON.stringify(core.analyze(TB.x, SR, { bpm: 87 }));
+  var fresh = new Function('return ' + core.__source() + ';')();
+  check(JSON.stringify(fresh.analyze(TB.x, SR, { bpm: 87 })) === ref, 'override: factory source re-evaluated gives identical result');
+  var it = core.analyzeIter(TB.x, SR, { bpm: 87 }), r;
+  while (!(r = it.next()).done) { /* step */ }
+  check(JSON.stringify(r.value) === ref, 'override: analyzeIter stepping identical');
+
+  // silent input: no tempo to refine, the request is returned as is
+  var sil = core.analyze(new Float32Array(SR * 10), SR, { bpm: 133 });
+  check(sil.bpm === 133 && sil.bpmAuto === 120, 'silence with override: bpm ' + sil.bpm + ', bpmAuto ' + sil.bpmAuto);
 })();
 
 // ---------------------------------------------------------------- robustness
@@ -281,16 +386,17 @@ var runtime = {};
 // ---------------------------------------------------------------- summary
 console.log('\n' + pad('track', 23) + pad('diff', 7) + lpad('bpm', 8) + lpad('phase', 7) + lpad('notes', 6) + lpad('nps', 6) +
   lpad('lim', 4) + lpad('med', 6) + lpad('p90', 6) + lpad('hold%', 6) + lpad('flk%', 6) + lpad('chd%', 6) + lpad('lvl', 4) +
-  lpad('L%', 4) + lpad('rep%', 5) + lpad('fsh%', 5) + lpad('run', 4) + lpad('viol', 5) + lpad('ms', 6));
+  lpad('L%', 6) + lpad('rep%', 5) + lpad('fsh%', 5) + lpad('run', 4) + lpad('srun', 5) + lpad('viol', 5) + lpad('ms', 6));
 rows.forEach(function (r) {
   console.log(pad(r.track, 23) + pad(r.diff, 7) + lpad(r.bpm.toFixed(2), 8) + lpad(r.ph.toFixed(1), 7) + lpad(r.n, 6) +
     lpad(r.dens.toFixed(2), 6) + lpad(r.lim ? 'y' : '-', 4) + lpad(r.med.toFixed(1), 6) + lpad(r.p90.toFixed(1), 6) +
     lpad(r.hold.toFixed(1), 6) + lpad(r.flick.toFixed(1), 6) + lpad(r.chord.toFixed(1), 6) + lpad(r.level, 4) +
-    lpad(r.ps.leftPct.toFixed(0), 4) + lpad(r.ps.repPct.toFixed(0), 5) + lpad(r.ps.fastSamePct.toFixed(0), 5) +
-    lpad(r.ps.maxFastRun, 4) + lpad(r.viol, 5) + lpad(r.ms, 6));
+    lpad(r.ps.leftPct.toFixed(1), 6) + lpad(r.ps.repPct.toFixed(0), 5) + lpad(r.ps.fastSamePct.toFixed(0), 5) +
+    lpad(r.ps.maxFastRun, 4) + lpad(r.ps.maxSingleRun, 5) + lpad(r.viol, 5) + lpad(r.ms, 6));
 });
 console.log('\ncolumns: phase=beat phase error (ms), med/p90=|note - nearest true onset| (ms), lim=onset-limited density,');
-console.log('L%=left-hand share, rep%=consecutive same-lane, fsh%=same-hand share of fast (<0.2s) transitions, run=longest fast same-hand run');
+console.log('L%=left-hand share, rep%=consecutive same-lane, fsh%=same-hand share of fast (<0.2s) transitions, run=longest fast same-hand run,');
+console.log('srun=longest same-hand run of single notes (chords end it, notes forced by an other-hand hold exempt)');
 console.log('runtime 4-min: ' + runtime.ms22 + ' ms @22.05k, ' + runtime.ms44 + ' ms @44.1k (incl. resample)');
 console.log('\n' + (checks - failures.length) + '/' + checks + ' checks passed');
 if (failures.length) { console.log('FAILED:\n  ' + failures.join('\n  ')); process.exit(1); }

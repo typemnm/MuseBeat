@@ -445,14 +445,15 @@ window.PB = window.PB || {};
     }
   }
 
-  function confirmDialog(title, html, okLabel, danger) {
+  /** focusCancel: start with 취소 focused (default for danger) so a stray Enter does not confirm */
+  function confirmDialog(title, html, okLabel, danger, focusCancel) {
     var m = openModal({
       title: title, body: html,
       buttons: [
         { label: '취소', value: false },
         { label: okLabel || '확인', value: true, primary: !danger, danger: !!danger }
       ],
-      focus: danger ? '.modal-actions .btn:first-child' : null
+      focus: danger || focusCancel ? '.modal-actions .btn:first-child' : null
     });
     return m.done.then(function (v) { return v === true; });
   }
@@ -595,7 +596,7 @@ window.PB = window.PB || {};
   };
   var onLeave = {
     select: function (next) { if (next !== 'select') stopPreview(); },
-    settings: function () { cancelCapture(); },
+    settings: function () { cancelCapture(); closeCalibration(); },
     play: function () { closePause(true); }
   };
 
@@ -728,7 +729,9 @@ window.PB = window.PB || {};
     $('#detail-artist').textContent = artistText(song.artist);
     drawJacket($('#detail-jacket'), song);
     var notes = song.noteCounts && song.noteCounts[state.diff];
-    var chips = '<span class="chip">BPM <b>' + (song.bpm ? Math.round(song.bpm) : '-') + '</b></span>' +
+    var chips = (C.isValidBpm(song.bpmOverride)
+      ? '<span class="chip warn bpm-ovr" title="채보 생성에 수동 지정한 BPM을 사용해요">BPM <b>' + esc(C.formatBpm(song.bpmOverride)) + '</b> · 수동</span>'
+      : '<span class="chip">BPM <b>' + (song.bpm ? Math.round(song.bpm) : '-') + '</b></span>') +
       '<span class="chip">길이 <b>' + C.formatTime(song.duration) + '</b></span>' +
       (notes ? '<span class="chip">노트 <b>' + C.formatInt(notes) + '</b></span>' : '') +
       (song.offsetMs ? '<span class="chip warn">곡 오프셋 <b>' + (song.offsetMs > 0 ? '+' : '') + song.offsetMs + 'ms</b></span>' : '');
@@ -843,7 +846,10 @@ window.PB = window.PB || {};
     var items = [
       { act: 'edit', label: '정보 편집', desc: '제목 · 아티스트' },
       { act: 'offset', label: '곡별 오프셋', desc: (song.offsetMs > 0 ? '+' : '') + (song.offsetMs || 0) + ' ms' },
+      { act: 'bpm', label: 'BPM 조정', desc: 'BPM ' + C.formatBpm(song.bpm) + (C.isValidBpm(song.bpmOverride) ? ' · 수동 지정' : ' · 자동 감지') },
       { act: 'regen', label: '채보 재생성', desc: '음원을 다시 분석' },
+      { act: 'export', label: '채보 내보내기', desc: 'JSON 파일로 저장' },
+      { act: 'import', label: '채보 가져오기', desc: 'JSON 파일에서 불러오기' },
       { act: 'delete', label: '곡 삭제', desc: '되돌릴 수 없음' }
     ];
     items.forEach(function (it) {
@@ -865,7 +871,10 @@ window.PB = window.PB || {};
       setTimeout(function () {
         if (act === 'edit') openEditInfo(song);
         else if (act === 'offset') openSongOffset(song);
+        else if (act === 'bpm') openBpmModal(song);
         else if (act === 'regen') regenerateChart(song);
+        else if (act === 'export') exportChart(song);
+        else if (act === 'import') pickChartFile(song);
         else if (act === 'delete') deleteSongFlow(song);
       }, 60);
     });
@@ -947,28 +956,170 @@ window.PB = window.PB || {};
     });
   }
 
-  function regenerateChart(song) {
-    confirmDialog('채보 재생성', '<strong>' + esc(song.title) + '</strong> 의 채보를 음원에서 다시 만듭니다.<br>모든 난이도의 기록이 초기화됩니다.', '재생성').then(function (ok) {
+  function emptyBest() { var best = {}; DIFFS.forEach(function (d) { best[d] = null; }); return best; }
+
+  /**
+   * opts.bpmOverride: Number (forced tempo) | null (auto-detect); omitted → keep the song's stored override.
+   * opts.confirmed: skip the confirmation dialog (the caller already showed the warning).
+   * The override is persisted only when regeneration succeeds.
+   */
+  function regenerateChart(song, opts) {
+    opts = opts || {};
+    var hasOpt = Object.prototype.hasOwnProperty.call(opts, 'bpmOverride');
+    var bpm = hasOpt ? opts.bpmOverride : song.bpmOverride;
+    if (!C.isValidBpm(bpm)) bpm = null;
+    var ask = opts.confirmed ? Promise.resolve(true)
+      : confirmDialog('채보 재생성', '<strong>' + esc(song.title) + '</strong> 의 채보를 음원에서 다시 만듭니다.' +
+        (bpm != null ? '<br>수동 지정한 BPM <strong>' + esc(C.formatBpm(bpm)) + '</strong> 을(를) 사용합니다.' : '') +
+        '<br>모든 난이도의 기록이 초기화됩니다.', '재생성');
+    ask.then(function (ok) {
       if (!ok) return;
       var jm = openJobsModal('채보 재생성');
       var job = jm.addJob(song.title);
       job.set(0.02, '음원 불러오는 중');
       loadBuffer(song.id).then(function (buf) {
-        return runChartGen(buf, job);
+        return runChartGen(buf, job, bpm);
       }).then(function (analysis) {
         job.set(0.96, '저장 중');
-        var best = {}; DIFFS.forEach(function (d) { best[d] = null; });
-        return PB.Storage.updateSong(song.id, { analysis: analysis, best: best });
+        return PB.Storage.updateSong(song.id, { analysis: analysis, best: emptyBest(), bpmOverride: bpm });
       }).then(function () {
         job.done('완료');
         jm.finish();
-        toast('채보를 다시 만들었어요', 'ok');
+        toast(bpm != null ? '채보를 다시 만들었어요 · BPM ' + C.formatBpm(bpm) : '채보를 다시 만들었어요', 'ok');
         return refreshLibrary(song.id);
       }).catch(function (err) {
         console.error(err);
         job.fail('실패', '채보를 만들지 못했어요: ' + (err && err.message || err));
         jm.finish();
       });
+    });
+  }
+
+  // ---------- BPM adjust ----------
+  function openBpmModal(song) {
+    var cur = typeof song.bpm === 'number' && isFinite(song.bpm) && song.bpm > 0 ? song.bpm : 0;
+    var manual = C.isValidBpm(song.bpmOverride);
+    var half = cur ? Math.round(cur / 2 * 100) / 100 : 0, dbl = cur ? Math.round(cur * 2 * 100) / 100 : 0;
+    var body = h('div', 'bpm-adjust',
+      '<div class="bpm-now"><span class="bpm-now-label">현재 BPM</span><span class="offset-big" id="bpm-cur"></span>' +
+      '<span class="chip' + (manual ? ' warn' : '') + '">' + (manual ? '수동 지정' +
+        (song.bpmAuto ? ' · 자동 감지 값 <b>' + esc(C.formatBpm(song.bpmAuto)) + '</b>' : '') : '자동 감지') + '</span></div>' +
+      '<div class="bpm-opts">' +
+      '<button class="btn" data-nav data-pick="half"' + (C.isValidBpm(half) ? '' : ' disabled') + '>÷2<span class="bpm-opt-val">' + (half ? esc(C.formatBpm(half)) : '-') + '</span></button>' +
+      '<button class="btn" data-nav data-pick="double"' + (C.isValidBpm(dbl) ? '' : ' disabled') + '>×2<span class="bpm-opt-val">' + (dbl ? esc(C.formatBpm(dbl)) : '-') + '</span></button>' +
+      '<button class="btn" data-nav data-pick="auto">자동 감지<span class="bpm-opt-val">' + (manual ? '수동 지정 해제' : '다시 감지') + '</span></button>' +
+      '</div>' +
+      '<div class="field"><label for="bpm-input">직접 입력 (' + C.BPM_MIN + '–' + C.BPM_MAX + ', 소수점 가능)</label>' +
+      '<input type="text" id="bpm-input" data-nav inputmode="decimal" maxlength="8" spellcheck="false" autocomplete="off" placeholder="예: 174"></div>' +
+      '<div class="bpm-target" id="bpm-target"></div>' +
+      '<p class="modal-note">재생성하면 이 곡의 모든 난이도 기록이 초기화됩니다.</p>');
+    body.querySelector('#bpm-cur').innerHTML = esc(C.formatBpm(cur)) + '<small>BPM</small>';
+    var input = body.querySelector('#bpm-input');
+    var target; // undefined = nothing chosen, null = auto, Number = forced
+    var inputBad = false;
+    function paint() {
+      $all('[data-pick]', body).forEach(function (b) {
+        var v = b.dataset.pick === 'half' ? half : b.dataset.pick === 'double' ? dbl : null;
+        b.classList.toggle('picked', !input.value.trim() && target !== undefined && target === v);
+      });
+      var t = body.querySelector('#bpm-target');
+      t.classList.toggle('bad', inputBad);
+      if (inputBad) t.textContent = C.BPM_MIN + '~' + C.BPM_MAX + ' 사이의 숫자를 입력해 주세요';
+      else if (target === undefined) t.innerHTML = '바꿀 BPM을 고르세요';
+      else if (target === null) t.innerHTML = '새 BPM <b>자동 감지</b>';
+      else t.innerHTML = '새 BPM <b>' + esc(C.formatBpm(target)) + '</b>';
+      var ok = m && m.panel.querySelector('#bpm-ok');
+      if (ok) ok.disabled = inputBad || target === undefined;
+    }
+    body.addEventListener('click', function (e) {
+      var b = e.target.closest('[data-pick]');
+      if (!b || b.disabled) return;
+      sfx('uiMove');
+      input.value = '';
+      inputBad = false;
+      target = b.dataset.pick === 'half' ? half : b.dataset.pick === 'double' ? dbl : null;
+      paint();
+    });
+    input.addEventListener('input', function () {
+      var raw = input.value.trim().replace(',', '.');
+      if (!raw) { inputBad = false; target = undefined; paint(); return; }
+      var v = /^\d{1,3}(\.\d{0,3})?$/.test(raw) ? parseFloat(raw) : NaN;
+      inputBad = !C.isValidBpm(v);
+      target = inputBad ? undefined : Math.round(v * 1000) / 1000;
+      paint();
+    });
+    function submit() {
+      if (inputBad || target === undefined) { sfx('uiBack'); return; }
+      sfx('uiSelect');
+      var v = target;
+      m.close('ok');
+      setTimeout(function () { regenerateChart(song, { bpmOverride: v, confirmed: true }); }, 60);
+    }
+    var m = openModal({
+      title: 'BPM 조정', sub: song.title, body: body,
+      focus: '.bpm-opts [data-nav]:not([disabled])',
+      buttons: [{ label: '취소', value: null }, { label: '재생성', value: 'ok', primary: true, id: 'bpm-ok', disabled: true }],
+      onButton: function (v) { if (v === 'ok') { submit(); return false; } },
+      onKey: function (e) { return navKey(e, m.panel, { wrap: true, onSubmit: submit }); }
+    });
+    paint();
+  }
+
+  // ---------- chart export / import ----------
+  function exportChart(song) {
+    Promise.all([PB.Storage.getMeta(song.id), PB.Storage.getAnalysis(song.id)]).then(function (r) {
+      var meta = r[0], an = r[1];
+      if (!meta || !an || !an.charts) throw new Error('채보 데이터를 찾을 수 없어요');
+      var data = C.makeChartExport(meta, an);
+      var name = C.chartFileName(meta.title, meta.artist);
+      var url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+      var a = document.createElement('a');
+      a.href = url; a.download = name; a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { if (a.parentNode) a.parentNode.removeChild(a); URL.revokeObjectURL(url); }, 2000);
+      toast('‘' + name + '’ 파일로 내보냈어요', 'ok');
+    }).catch(function (err) {
+      console.error(err);
+      toast('채보를 내보내지 못했어요: ' + (err && err.message || err), 'err', 4000);
+    });
+  }
+
+  var importTarget = null;
+  function pickChartFile(song) {
+    importTarget = song.id;
+    var input = $('#chart-input');
+    input.value = '';
+    input.click();
+  }
+
+  function importFail(msg) { toast('채보를 가져오지 못했어요 · ' + msg, 'err', 5000); }
+
+  function importChartFile(file) {
+    var id = importTarget || (currentSong() && currentSong().id);
+    importTarget = null;
+    if (!file || !id) return;
+    if (file.size > C.CHART_MAX_BYTES) { importFail('파일이 너무 커요 (5MB 이하만 가져올 수 있어요)'); return; }
+    var meta;
+    Promise.all([PB.Storage.getMeta(id), file.text()]).then(function (r) {
+      meta = r[0];
+      if (!meta) { importFail('곡을 찾을 수 없어요'); return; }
+      var res = C.parseChartFile(r[1], meta.duration);
+      if (!res.ok) { importFail(res.error); return; }
+      var diff = Math.abs(res.fileDuration - (meta.duration || 0));
+      var mismatch = diff > 1 ? '<p class="modal-warn">파일의 곡 길이(<strong>' + C.formatTime(res.fileDuration) + '</strong>)가 이 곡(<strong>' +
+        C.formatTime(meta.duration) + '</strong>)과 ' + (Math.round(diff * 10) / 10) + '초 달라요. 다른 음원용 채보일 수 있어요.</p>' : '';
+      return confirmDialog('채보 가져오기', mismatch + '<strong>' + esc(meta.title) + '</strong> 의 채보를 파일의 채보로 바꿉니다.<br>모든 난이도의 기록이 초기화됩니다.' +
+        (mismatch ? '<br>그래도 가져올까요?' : ''), '가져오기', false, !!mismatch).then(function (ok) {
+        if (!ok) return;
+        return PB.Storage.updateSong(id, { analysis: res.analysis, best: emptyBest() }).then(function () {
+          toast('채보를 가져왔어요', 'ok');
+          return refreshLibrary(id);
+        });
+      });
+    }).catch(function (err) {
+      console.error(err);
+      importFail(err && err.message || String(err));
     });
   }
 
@@ -1038,15 +1189,18 @@ window.PB = window.PB || {};
     return api;
   }
 
-  function runChartGen(buf, job) {
+  /** bpm: Number (40..300) forces the tempo; anything else → auto-detect (option omitted). */
+  function runChartGen(buf, job, bpm) {
     var G = window.PB && PB.ChartGen;
     if (!G || typeof G.generate !== 'function') return Promise.reject(new Error('채보 생성 모듈을 찾을 수 없습니다'));
     job.set(0.08, '분석 준비 중');
-    return Promise.resolve(G.generate(buf, {
+    var gopts = {
       onProgress: function (p, label) {
         job.set(0.08 + C.clamp(+p || 0, 0, 1) * 0.86, label || '분석 중');
       }
-    })).then(function (an) {
+    };
+    if (C.isValidBpm(bpm)) gopts.bpm = bpm;
+    return Promise.resolve(G.generate(buf, gopts)).then(function (an) {
       if (!an || !an.charts) throw new Error('분석 결과가 올바르지 않습니다');
       return an;
     });
@@ -1460,13 +1614,17 @@ window.PB = window.PB || {};
     body.innerHTML = '';
     var left = h('div', 'set-col'), right = h('div', 'set-col');
     left.appendChild(makeGroup('게임플레이', ['noteSpeed', 'easyFlick', 'autoplay']));
-    left.appendChild(makeGroup('오디오', ['audioOffsetMs', 'musicVolume', 'sfxVolume', 'hitSound']));
+    var audioGroup = makeGroup('오디오', ['audioOffsetMs', 'musicVolume', 'sfxVolume', 'hitSound']);
+    var offRow = audioGroup.querySelector('.set-row[data-key="audioOffsetMs"]');
+    audioGroup.insertBefore(makeCalibRow(), offRow.nextSibling);
+    left.appendChild(audioGroup);
     right.appendChild(makeGroup('화면', ['bgDim']));
     right.appendChild(makeKeyGroup());
     right.appendChild(h('div', 'set-group glass set-help',
       '<h3>오프셋 맞추기</h3><ul>' +
       '<li>노트가 판정선에 닿을 때 <b>소리가 늦게</b> 들리면 오디오 오프셋을 <b>+</b> 쪽으로 올리세요.</li>' +
       '<li>판정이 계속 <b class="c-late">LATE</b>로 나오면 <b>+</b>, <b class="c-early">EARLY</b>로 나오면 <b>−</b> 쪽으로 5~10ms씩 조정해 보세요.</li>' +
+      '<li><b>오프셋 측정</b>을 열고 일정한 박자 소리에 맞춰 키를 누르면 추천 값을 계산해 줘요. 이어폰을 바꿨을 때 한 번씩 측정해 보세요.</li>' +
       '<li>블루투스 이어폰은 지연이 커서 +100ms 이상이 필요할 수 있어요. 특정 곡만 어긋나면 곡 메뉴의 ‘곡별 오프셋’을 쓰세요.</li></ul>'));
     body.appendChild(left); body.appendChild(right);
   }
@@ -1521,6 +1679,7 @@ window.PB = window.PB || {};
       row.__adjust = function (dir, fine) {
         if (setV(C.settings[key] + dir * (fine ? def.fine : def.step))) adjustSfx(key);
       };
+      row.__paint = paint;
       var dragging = false;
       var fromX = function (e) {
         var r = slider.getBoundingClientRect();
@@ -1555,6 +1714,248 @@ window.PB = window.PB || {};
       paintT();
     }
     return row;
+  }
+
+  function makeCalibRow() {
+    var row = h('div', 'set-row set-action');
+    row.tabIndex = 0;
+    row.setAttribute('data-nav', '');
+    row.dataset.key = 'calibrate';
+    row.innerHTML = '<div class="set-label">오프셋 측정<small>박자 소리에 맞춰 눌러 추천 값을 찾아요</small></div>' +
+      '<span class="set-action-btn">측정하기 ›</span>';
+    row.__activate = function () { openCalibration(); };
+    row.addEventListener('click', function () { row.focus({ preventScroll: true }); openCalibration(); });
+    return row;
+  }
+
+  // =====================================================================
+  //  offset calibration
+  //  Clicks are scheduled on the AudioContext timeline; taps are read with PB.Audio.now() (output-latency
+  //  compensated, same clock the game judges with), so the median tap−click deviation is directly the
+  //  audioOffsetMs the game needs (positive = the player hears/taps late).
+  // =====================================================================
+  var CALIB_BPM = 100, CALIB_WARMUP = 4, CALIB_COUNT = 16, CALIB_MAX_CLICKS = 40, CALIB_LEAD = 0.6;
+  var calib = null;
+
+  function audioNow() {
+    var A = audioApi();
+    if (!A || !A.ctx) return 0;
+    if (typeof A.now === 'function') return A.now();
+    var ctx = A.ctx, ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
+    if (ts && ts.performanceTime > 0 && ts.contextTime > 0) {
+      var t = ts.contextTime + (performance.now() - ts.performanceTime) / 1000;
+      if (t <= ctx.currentTime + 0.05 && t >= ctx.currentTime - 0.5) return t;
+    }
+    return ctx.currentTime - (ctx.outputLatency || ctx.baseLatency || 0);
+  }
+  /** event time on the audioNow() clock (same correction as the engine's input module) */
+  function eventAudioTime(e) {
+    var t = audioNow();
+    var ts = e && e.timeStamp;
+    if (ts) {
+      var d = (performance.now() - ts) / 1000;
+      if (d > 0 && d < 0.25) t -= d;
+    }
+    return t;
+  }
+
+  function openCalibration() {
+    if (calib) return;
+    sfx('uiSelect');
+    stopPreview();
+    var beat = 60 / CALIB_BPM;
+    var body = h('div', 'calib',
+      '<p class="calib-lead">일정한 박자로 ‘틱’ 소리가 납니다. 소리에 맞춰 <kbd>Space</kbd>(또는 탭 키)나 아래 원을 누르세요.<br>' +
+      '처음 ' + CALIB_WARMUP + '번은 연습이고, 다음 ' + CALIB_COUNT + '번으로 측정합니다.</p>' +
+      '<button class="calib-pad" data-nav type="button" aria-label="박자에 맞춰 누르기"><span class="calib-ring"></span>' +
+      '<span class="calib-main"></span><span class="calib-sub"></span></button>' +
+      '<div class="calib-dots" aria-hidden="true"></div>' +
+      '<div class="calib-result" hidden></div>');
+    var pad = body.querySelector('.calib-pad'), ring = body.querySelector('.calib-ring');
+    var dots = body.querySelector('.calib-dots'), resBox = body.querySelector('.calib-result');
+    for (var i = 0; i < CALIB_WARMUP + CALIB_COUNT; i++) dots.appendChild(h('span', 'calib-dot' + (i < CALIB_WARMUP ? ' warm' : '')));
+
+    var st = calib = {
+      phase: 'ready', clicks: [], taps: [], next: 0, timer: 0, raf: 0, nodes: [], result: null, modal: null,
+      run: 0 // bumps on every (re)start / close so stale async work is ignored
+    };
+
+    function setPad(main, sub) {
+      body.querySelector('.calib-main').textContent = main;
+      body.querySelector('.calib-sub').textContent = sub;
+    }
+    function paintDots() {
+      $all('.calib-dot', dots).forEach(function (d, k) { d.classList.toggle('on', k < st.taps.length); });
+    }
+    function setButtons() {
+      var m = st.modal;
+      if (!m) return;
+      if (st.phase === 'result') m.setButtons([{ label: '취소', value: null }, { label: '다시 측정', value: 'retry', close: false }, { label: '적용', value: 'apply', primary: true }]);
+      else if (st.phase === 'fail') m.setButtons([{ label: '취소', value: null }, { label: '다시 측정', value: 'retry', primary: true, close: false }]);
+      else m.setButtons([{ label: '취소', value: null }]);
+    }
+    function stopAudio() {
+      clearInterval(st.timer); st.timer = 0;
+      cancelAnimationFrame(st.raf); st.raf = 0;
+      st.nodes.forEach(function (n) {
+        try { n.osc.onended = null; n.osc.stop(0); } catch (e) { /* not started / already stopped */ }
+        try { n.osc.disconnect(); n.gain.disconnect(); } catch (e) { /* ignore */ }
+      });
+      st.nodes = [];
+      ring.style.opacity = '0';
+      pad.style.removeProperty('--pulse');
+    }
+    function scheduleClick(ctx, when, accent) {
+      var A = audioApi();
+      var osc = ctx.createOscillator(), g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = accent ? 1760 : 1318.5;
+      g.gain.setValueAtTime(0, when);
+      g.gain.linearRampToValueAtTime(0.5, when + 0.002);
+      g.gain.exponentialRampToValueAtTime(0.001, when + 0.07);
+      osc.connect(g);
+      g.connect((A && A.master) || ctx.destination);
+      osc.start(when);
+      osc.stop(when + 0.09);
+      var node = { osc: osc, gain: g };
+      st.nodes.push(node);
+      osc.onended = function () {
+        try { g.disconnect(); } catch (e) { /* ignore */ }
+        var k = st.nodes.indexOf(node); if (k >= 0) st.nodes.splice(k, 1);
+      };
+    }
+    function pump(ctx) {
+      var horizon = ctx.currentTime + 0.2;
+      while (st.clicks.length < CALIB_MAX_CLICKS && st.next < horizon) {
+        scheduleClick(ctx, st.next, st.clicks.length % 4 === 0);
+        st.clicks.push(st.next);
+        st.next += beat;
+      }
+      // out of clicks: give the last one time to be answered, then evaluate what we have
+      if (st.clicks.length >= CALIB_MAX_CLICKS && audioNow() > st.clicks[st.clicks.length - 1] + beat) finish();
+    }
+    function frame() {
+      if (st.phase !== 'running') return;
+      st.raf = requestAnimationFrame(frame);
+      var now = audioNow(), last = -1;
+      for (var k = st.clicks.length - 1; k >= 0; k--) { if (st.clicks[k] <= now) { last = st.clicks[k]; break; } }
+      var p = last < 0 ? 0 : Math.exp(-(now - last) * 7);
+      ring.style.opacity = p.toFixed(3);
+      ring.style.transform = 'scale(' + (1 + (1 - p) * 0.22).toFixed(3) + ')';
+      pad.style.setProperty('--pulse', p.toFixed(3));
+    }
+    function start() {
+      var run = ++st.run;
+      stopAudio();
+      stopPreview();
+      st.phase = 'starting'; st.clicks = []; st.taps = []; st.result = null;
+      resBox.hidden = true; pad.hidden = false; dots.hidden = false;
+      paintDots(); setButtons();
+      setPad('준비 중…', '');
+      ensureAudio().then(function () {
+        if (run !== st.run || !st.modal || st.modal.closed) return;
+        var A = audioApi(), ctx = A && A.ctx;
+        if (!ctx || ctx.state !== 'running') { fail('오디오를 시작하지 못했어요. 화면을 한 번 클릭한 뒤 다시 측정해 주세요.'); return; }
+        st.phase = 'running';
+        st.next = ctx.currentTime + CALIB_LEAD;
+        setPad('듣고 누르기', '연습 0 / ' + CALIB_WARMUP);
+        st.timer = setInterval(function () { pump(ctx); }, 25);
+        pump(ctx);
+        st.raf = requestAnimationFrame(frame);
+      });
+    }
+    function tap(e) {
+      if (st.phase === 'ready' || st.phase === 'fail') { start(); return; }
+      if (st.phase !== 'running' || !st.clicks.length) return;
+      var t = eventAudioTime(e);
+      if (t < st.clicks[0] - beat / 2) return; // before the first click: not an answer
+      st.taps.push(t);
+      paintDots();
+      pad.classList.remove('hit'); void pad.offsetWidth; pad.classList.add('hit');
+      var n = st.taps.length;
+      if (n <= CALIB_WARMUP) setPad('듣고 누르기', '연습 ' + n + ' / ' + CALIB_WARMUP);
+      else setPad(String(n - CALIB_WARMUP), '측정 ' + (n - CALIB_WARMUP) + ' / ' + CALIB_COUNT);
+      if (n >= CALIB_WARMUP + CALIB_COUNT) finish();
+    }
+    function finish() {
+      if (st.phase !== 'running') return;
+      stopAudio();
+      var r = C.calibrateOffset(st.taps.slice(CALIB_WARMUP), st.clicks, { outlierMs: 200, minValid: 10 });
+      if (!r) {
+        var got = Math.max(0, st.taps.length - CALIB_WARMUP);
+        fail(got < CALIB_COUNT ? '입력이 부족해요 (' + got + ' / ' + CALIB_COUNT + '번). 소리에 맞춰 끝까지 눌러 주세요.'
+          : '소리와 많이 어긋난 입력이 많아 값을 계산하지 못했어요. 다시 측정해 주세요.');
+        return;
+      }
+      st.result = r;
+      st.phase = 'result';
+      var cur = C.settings.audioOffsetMs;
+      var sign = function (v) { return (v > 0 ? '+' : '') + v; };
+      resBox.innerHTML = '<div class="calib-label">추천 오디오 오프셋</div>' +
+        '<div class="offset-big">' + sign(r.suggestedMs) + '<small>ms</small></div>' +
+        '<div class="chips"><span class="chip">중앙값 <b>' + sign(r.medianMs) + 'ms</b></span>' +
+        '<span class="chip' + (r.spreadMs > 50 ? ' warn' : '') + '">편차 <b>±' + r.spreadMs + 'ms</b></span>' +
+        '<span class="chip">유효 입력 <b>' + r.used + ' / ' + (r.used + r.dropped) + '</b></span>' +
+        '<span class="chip">현재 설정 <b>' + sign(cur) + 'ms</b></span></div>' +
+        '<p class="calib-note">' + (r.spreadMs > 50 ? '입력 간격이 많이 흔들렸어요. 정확한 값을 원하면 다시 측정해 보세요.'
+          : '적용하면 오디오 오프셋이 ' + sign(r.suggestedMs) + 'ms로 바뀝니다. 양수일수록 노트 판정이 늦어집니다.') + '</p>';
+      pad.hidden = true; dots.hidden = true; resBox.hidden = false;
+      setButtons();
+      sfx('uiSelect');
+    }
+    function fail(msg) {
+      stopAudio();
+      st.phase = 'fail';
+      resBox.innerHTML = '<p class="calib-fail"></p>';
+      resBox.querySelector('.calib-fail').textContent = msg;
+      pad.hidden = true; dots.hidden = true; resBox.hidden = false;
+      setButtons();
+    }
+
+    pad.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      pad.focus({ preventScroll: true });
+      tap(e);
+    });
+    pad.__activate = function () { if (st.phase === 'ready') start(); }; // Enter on the focused pad starts
+    setPad('시작', 'Space 또는 클릭');
+
+    st.modal = openModal({
+      title: '오프셋 측정', sub: CALIB_BPM + ' BPM', body: body,
+      focus: '.calib-pad',
+      buttons: [{ label: '취소', value: null }],
+      onKey: function (e) {
+        var code = e.code, s = C.settings;
+        var isTap = code === 'Space' || (s.keysTap || []).indexOf(code) >= 0 || (s.keysFlick || []).indexOf(code) >= 0;
+        if (isTap && (st.phase === 'ready' || st.phase === 'starting' || st.phase === 'running')) {
+          e.preventDefault();
+          if (!e.repeat) tap(e);
+          return true;
+        }
+        return false;
+      },
+      onButton: function (v) {
+        if (v === 'retry') { start(); return false; }
+        if (v === 'apply' && st.result) {
+          C.settings.audioOffsetMs = C.clamp(st.result.suggestedMs, -300, 300);
+          C.saveSettings();
+          var row = $('#settings-body .set-row[data-key="audioOffsetMs"]');
+          if (row && row.__paint) row.__paint();
+          toast('오디오 오프셋을 ' + (C.settings.audioOffsetMs > 0 ? '+' : '') + C.settings.audioOffsetMs + 'ms로 설정했어요', 'ok');
+        }
+      },
+      onClose: function () {
+        st.run++;
+        stopAudio();
+        st.phase = 'closed';
+        if (calib === st) calib = null;
+      }
+    });
+  }
+
+  function closeCalibration() {
+    if (calib && calib.modal && !calib.modal.closed) calib.modal.close(null);
   }
 
   function makeKeyGroup() {
@@ -1760,6 +2161,10 @@ window.PB = window.PB || {};
       if (files && files.length) addFiles(files);
     });
     wireDragDrop();
+    $('#chart-input').addEventListener('change', function (e) {
+      var f = e.target.files && e.target.files[0];
+      if (f) importChartFile(f); else importTarget = null;
+    });
 
     // pause menu
     $('#pause-menu').addEventListener('click', function (e) {
@@ -1810,7 +2215,9 @@ window.PB = window.PB || {};
         hasGame: !!(state.play && state.play.game),
         modals: modalStack.length,
         cache: bufCache.map(function (e) { return e.id; }),
-        capture: !!state.capture
+        capture: !!state.capture,
+        calib: calib ? { phase: calib.phase, clicks: calib.clicks.slice(), taps: calib.taps.length, result: calib.result,
+          timers: !!(calib.timer || calib.raf), nodes: calib.nodes.length } : null
       };
     }
   };

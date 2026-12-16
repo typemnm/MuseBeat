@@ -14,6 +14,7 @@ window.PB = window.PB || {};
       var c = A.ctx || new OfflineAudioContext(1, 1, 44100);
       return c.decodeAudioData(ab);
     },
+    now: function () { return A.ctx ? A.ctx.currentTime : 0; },
     setVolumes: function (v) { log.push(['setVolumes', v.music, v.sfx]); },
     sfx: function (name) { log.push(['sfx', name]); },
     preview: function (buf, start) { log.push(['preview', buf && buf.duration, start]); },

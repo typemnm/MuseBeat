@@ -27,7 +27,8 @@ index.html 스크립트 순서: core, storage, audio, input, render, game, chart
 { version:1, difficulty:'easy'|'normal'|'hard'|'expert', level:Number(1..30),
   notes:[ { t:Number(초, 오디오 시작 기준), lane:0..5, type:'tap'|'flick'|'hold', dur:Number(초, hold만) } ] } // t 오름차순
 // Analysis (ChartGen 결과)
-{ bpm:Number, offset:Number(첫 박 시각, 초), duration:Number(초), previewStart:Number(초, 가장 에너지 높은 구간 시작),
+{ bpm:Number, bpmAuto:Number(자동 감지가 고른 템포. 수동 지정 여부와 무관하게 채움. 예전 분석에는 없을 수 있음),
+  offset:Number(첫 박 시각, 초), duration:Number(초), previewStart:Number(초, 가장 에너지 높은 구간 시작),
   charts:{ easy:Chart, normal:Chart, hard:Chart, expert:Chart } }
 // Settings (core.js 소유, localStorage 'pb.settings')
 { noteSpeed:8 (1..12, 0.5 단위), audioOffsetMs:0 (-300..300; 양수 = 노트가 늦게 판정되도록), musicVolume:0.8, sfxVolume:0.7,
@@ -51,6 +52,8 @@ PB.Audio.setVolumes({music, sfx}) // 0..1
 PB.Audio.sfx(name)                // 즉시 재생. name: 'tap','flick','holdStart','holdEnd','miss','uiMove','uiSelect','uiBack','start','result','rankUp'
 PB.Audio.preview(audioBuffer, startSec) // 페이드인 루프 미리듣기(약 15초 구간, 끝에서 페이드아웃 후 반복)
 PB.Audio.stopPreview()
+PB.Audio.now()                    // 지금 귀에 들리는 소리의 AudioContext 시각(초). ctx.currentTime·start(when)과 같은 축.
+                                  // getOutputTimestamp로 출력 지연을 반영(게임 시계와 같은 계산), 불가하면 currentTime - outputLatency. ctx 없으면 0
 ```
 효과음은 전부 Web Audio 신시사이즈(오실레이터/노이즈/엔벨로프)로 자체 제작. 맑고 짧은 글래스·벨 계열 톤. 탭은 저지연이 최우선.
 
@@ -83,16 +86,17 @@ game.destroy();   // 오디오 정지, 리스너/RAF 해제
 
 ### PB.ChartGen (CHARTGEN)
 ```js
-PB.ChartGen.generate(audioBuffer, { onProgress(p /*0..1*/, stageLabel /*한국어*/) }) // Promise<Analysis>
-PB.ChartGenCore.analyze(monoFloat32, sampleRate, { onProgress }) // 순수 함수(동기 또는 제너레이터), DOM 무의존. Node에서 require 가능 (module.exports 병행)
+PB.ChartGen.generate(audioBuffer, { bpm, onProgress(p /*0..1*/, stageLabel /*한국어*/) }) // Promise<Analysis>
+PB.ChartGenCore.analyze(monoFloat32, sampleRate, { bpm, onProgress }) // 순수 함수(동기 또는 제너레이터), DOM 무의존. Node에서 require 가능 (module.exports 병행)
 ```
+- `bpm`(선택): 수동 템포. 유한한 number이고 40~300일 때만 적용하고, 그 밖의 값(문자열, NaN, 범위 밖)은 무시해 자동 감지와 같은 결과를 낸다. 적용 시 70~200 옥타브 정규화와 옥타브 검사를 하지 않고 박 위상만 추정하며, 주기는 요청값의 ±0.5% 안에서만 보정한다(사용자가 128처럼 반올림한 값을 넣는 경우 대비). 결과의 `bpm`은 보정된 값, `bpmAuto`는 자동 감지 값.
 - generate: 모노 다운믹스(필요시 22050Hz로 리샘플) → Blob 인라인 Web Worker에서 Core 실행. Worker 생성 실패 시 메인 스레드에서 청크 단위 비동기로 폴백. Worker 소스는 `PB.ChartGenCore` 함수들의 `toString()` 으로 구성하여 단일 파일 빌드에서도 동작해야 함.
 - 알고리즘 요구:
   1. STFT(자체 FFT) → 다중 대역(저/중/고) 스펙트럴 플럭스 온셋 강도 함수, 적응형 임계 피크 검출.
   2. BPM: 온셋 강도 자기상관/콤 필터, 70~200 범위로 옥타브 정규화. 박 위상(offset) 추정.
   3. 온셋을 박 격자에 양자화(easy/normal: 1/2박, hard/expert: 1/4박). 격자에서 너무 멀면(> 격자의 35%) 원시 시각 유지.
   4. 난이도별 밀도(평균 노트/초 목표, 온셋 강도 상위부터 채택): easy 1.3~1.8, normal 2.2~3.0, hard 3.5~4.5, expert 5~6.5. 조용한 구간은 자연스럽게 성기게. 곡 처음 1.5초 이내 노트 금지.
-  5. 레인 배치: 스펙트럴 센트로이드/대역 우세에 따른 좌↔우 흐름 + 패턴 규칙. 동시타 최대 2(easy는 동시타 없음, 양손이 나뉘도록 좌 0-2/우 3-5 각 1개). 같은 레인 연타 최소 간격: expert 0.16s, hard 0.2s, normal 0.3s, easy 0.45s. 계단/트릴 등 자연스러운 손배치 선호, 시드 고정 PRNG(결정적 결과).
+  5. 레인 배치: 스펙트럴 센트로이드/대역 우세에 따른 좌↔우 흐름 + 패턴 규칙. 동시타 최대 2(easy는 동시타 없음, 양손이 나뉘도록 좌 0-2/우 3-5 각 1개). 같은 레인 연타 최소 간격: expert 0.16s, hard 0.2s, normal 0.3s, easy 0.45s. 계단/트릴 등 자연스러운 손배치 선호, 시드 고정 PRNG(결정적 결과). 손 균형: 왼손(레인 0-2) 노트 비율 44~56%, hard/expert는 한 손 단일 노트 연속 최대 3(normal 4. 동시타는 연속을 끊고, 반대 손 hold 때문에 강제된 노트는 세지 않음). hold를 놓는 손은 곡 전체 균형이 맞는 쪽으로 고른다.
   6. hold: 지속음(온셋 뒤 에너지 유지 & 다음 온셋까지 간격 ≥ 1박)에서 생성, 길이 0.4~4초, 비율 약 8~15%. hold 중 같은 레인에 다른 노트 금지. hold 진행 중에는 반대 손 쪽에만 노트 배치.
   7. flick: 강한 악센트/프레이즈 끝에 5~10%(easy는 0~3%). flick 직후 같은 레인 0.25s 내 노트 금지.
   8. level: 밀도 기반 산정(easy 5~9, normal 10~15, hard 16~22, expert 23~30).
@@ -101,15 +105,23 @@ PB.ChartGenCore.analyze(monoFloat32, sampleRate, { onProgress }) // 순수 함�
 ### PB.Core / PB.Storage / PB.UI (SHELL)
 ```js
 PB.Core.settings            // 로드된 Settings (기본값 병합), PB.Core.saveSettings()
+PB.Core.isValidBpm(v) / formatBpm(v) / BPM_MIN(40) / BPM_MAX(300)
+PB.Core.calibrateOffset(taps, clicks, {outlierMs=200, minValid=10}) // 순수 함수. 같은 시계의 초 단위 시각 배열.
+                            // 각 탭을 가장 가까운 클릭에 맞추고 outlierMs 넘는 것은 버림. 남은 탭이 minValid 미만이면 null,
+                            // 아니면 {medianMs, spreadMs(표준편차), suggestedMs(반올림 중앙값, -300..300), used, dropped}. 늦게 누르면 양수
+PB.Core.makeChartExport(meta, analysis) / chartFileName(title, artist) // 채보 파일 객체, "아티스트 - 제목.pbchart.json"
+PB.Core.parseChartFile(text, songDuration) // 순수 함수, 예외 없음. {ok:true, analysis, fileDuration} | {ok:false, error(한국어)}
 PB.Storage.addSong({title, artist, audioBlob, analysis}) // Promise<id>   (IndexedDB 'prisma-beat')
-PB.Storage.listSongs()      // Promise<[{id,title,artist,bpm,duration,levels:{easy..},best:{easy:{score,rank,fullCombo}|null,..},addedAt}]> (Blob 제외)
+PB.Storage.listSongs()      // Promise<[{id,title,artist,bpm,bpmAuto(Number|null),bpmOverride(Number 40..300|null),duration,levels:{easy..},best:{easy:{score,rank,fullCombo}|null,..},addedAt}]> (Blob 제외)
 PB.Storage.getSong(id)      // Promise<{...메타, audioBlob, analysis}>
 PB.Storage.updateSong(id, patch) / deleteSong(id) / saveScore(id, difficulty, result) // 최고 점수만 갱신
 ```
 화면 흐름: 타이틀 → 곡 선택(라이브러리) → [곡 추가: 파일 선택/드래그앤드롭 → 디코드 → 분석 진행바 → 저장] → 난이도 선택 → 플레이 → 결과 → 곡 선택.
 - 곡 추가: 여러 파일 동시 드롭 지원. 제목/아티스트는 파일명 `아티스트 - 제목.mp3` 패턴에서 추정, 이후 편집 가능.
 - 곡 선택: 카드 리스트(↑↓/휠/클릭), 선택 시 `PB.Audio.preview`, 난이도 탭(←→), 최고 기록/랭크 표시, Enter로 시작. 곡별 메뉴: 정보 편집, 채보 재생성, 곡별 오프셋(ms, song.offsetMs — settings.audioOffsetMs에 더해 게임에 전달), 삭제(확인).
-- 설정 화면: 노트 속도, 오디오 오프셋, 음량, 키 바인딩 재설정, easyFlick, autoplay, 배경 어둡기.
+  - BPM 조정: ÷2, ×2, 직접 입력(40~300), 자동 감지. 확인하면 `generate(buf, {bpm})`으로 재생성하고(기록 초기화) 성공 시 `song.bpmOverride`에 저장. 일반 채보 재생성도 저장된 bpmOverride를 그대로 쓴다.
+  - 채보 내보내기/가져오기: 파일 형식 `{ format:'prisma-beat-chart', version:1, title, artist, duration, bpmOverride, offsetMs, analysis }`(음원 없음). 가져오기는 신뢰할 수 없는 입력으로 보고 `parseChartFile`로 엄격히 검증한다(5MB 이하, 난이도 4개 모두, 노트는 t 오름차순·0 ≤ t ≤ 곡 길이+1·lane 정수 0..5·type 3종·hold는 dur > 0이고 곡 길이+1 안에서 끝남, 난이도당 최대 20000개). 검증한 필드만 다시 조립해 저장하고, 제목·아티스트·bpmOverride·offsetMs는 가져오지 않는다. 곡 길이가 1초 넘게 다르면 확인을 받는다. 가져오면 기록 초기화.
+- 설정 화면: 노트 속도, 오디오 오프셋(+ 오프셋 측정: 100 BPM 클릭에 맞춰 연습 4번 뒤 16번 탭 → `calibrateOffset` 추천 값을 적용. 탭 시각은 `PB.Audio.now()` 축으로 잰다), 음량, 키 바인딩 재설정, easyFlick, autoplay, 배경 어둡기.
 - 일시정지 메뉴(onPauseChange): 계속하기 / 다시 시작 / 곡 선택으로.
 - 결과 화면: 랭크 등장 애니메이션, 점수 카운트업, 판정 분포 바, FULL COMBO / ALL PERFECT 배지, EARLY/LATE, 신기록 표시, 다시하기/곡 선택.
 - 디코드한 AudioBuffer는 메모리 캐시(최근 3곡).

@@ -37,17 +37,17 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
       },
       normal: {
         div: 2, density: [2.2, 3.0], jack: 0.30, minGap: 0.17, cap2s: 8,
-        chordFrac: 0.05, chordMax: 0.16, chordGap: 0.27, holdFrac: 0.11, flickFrac: 0.07,
+        chordFrac: 0.05, chordMax: 0.16, chordGap: 0.27, holdFrac: 0.11, flickFrac: 0.07, handRun: 4,
         level: [10, 15], levelM: [2.0, 4.3], metric: [1.0, 0.8, 0.5]
       },
       hard: {
         div: 4, density: [3.5, 4.5], jack: 0.20, minGap: 0.11, cap2s: 13,
-        chordFrac: 0.08, chordMax: 0.24, chordGap: 0.16, holdFrac: 0.11, flickFrac: 0.07,
+        chordFrac: 0.08, chordMax: 0.24, chordGap: 0.16, holdFrac: 0.11, flickFrac: 0.07, handRun: 3,
         level: [16, 22], levelM: [3.3, 6.6], metric: [1.0, 0.82, 0.62, 0.55]
       },
       expert: {
         div: 4, density: [5.0, 6.5], jack: 0.16, minGap: 0.075, cap2s: 18,
-        chordFrac: 0.12, chordMax: 0.34, chordGap: 0.11, holdFrac: 0.11, flickFrac: 0.07,
+        chordFrac: 0.12, chordMax: 0.34, chordGap: 0.11, holdFrac: 0.11, flickFrac: 0.07, handRun: 3,
         level: [23, 30], levelM: [4.8, 9.6], metric: [1.0, 0.86, 0.68, 0.58]
       }
     };
@@ -624,12 +624,18 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
         res.rTest = { lo: bestB / 2, hi: bestB, r: r2 };
         if (r2 < 0.5) chosen = bestB / 2;
       }
-      var Pf = 60 * fps / chosen;
-      var ph = bestPhase(ds, Pf, 0.25).phase;
-      var T = Pf / fps, a = ph / fps + ONSET_LAT;
+      res.ds = ds;
+      fitBeats(res, ds, fps, O.onsets, chosen, null);
+      return res;
+    }
 
-      // least-squares refinement of period and phase on strong on-beat onsets
-      var ons = O.onsets;
+    // Phase estimate (comb filter) for a fixed tempo, then least-squares
+    // refinement of period and phase on strong on-beat onsets. band {lo, hi}
+    // (seconds per beat), if given, bounds the refined period.
+    function fitBeats(res, ds, fps, ons, bpm, band) {
+      var Pf = 60 * fps / bpm;
+      var ph = bestPhase(ds, Pf, 0.25).phase;
+      var T = Pf / fps, a = ph / fps + ONSET_LAT, i;
       var sth = percentileOf(ons.map(function (q) { return q.strength; }), 0.4);
       var tols = [0.2, 0.14, 0.1, 0.08];
       for (var it = 0; it < tols.length; it++) {
@@ -649,15 +655,37 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
         var den = Sw * Skk - Sk * Sk;
         if (Math.abs(den) < 1e-12) break;
         var T2 = (Sw * Skt - Sk * St) / den;
-        var a2 = (St - T2 * Sk) / Sw - kref * T2;
         if (!(Math.abs(T2 / T - 1) < 0.03)) break;
+        if (band) T2 = clamp(T2, band.lo, band.hi);
+        var a2 = (St - T2 * Sk) / Sw - kref * T2;
         T = T2; a = a2; res.fitCount = cnt;
       }
       res.period = T;
       res.bpm = 60 / T;
       res.phase = a;
-      res.ds = ds;
       return res;
+    }
+
+    // Manual tempo: keep the requested tempo (no octave normalisation / test),
+    // estimate only the phase and allow a small (<= 0.5 %) period refinement.
+    function overrideTempo(auto, F, O, bpm) {
+      var res = { bpm: bpm, period: 60 / bpm, phase: 0, candidates: auto.candidates, rTest: null, fitCount: 0, manual: true };
+      if (!auto.ds) return res;
+      res.ds = auto.ds;
+      // coarse period search within the allowed band (rounded user input):
+      // comb-filter salience of the smoothed ODF; visiting offsets 0, -1, +1,
+      // -2, ... with a strict '>' keeps ties closest to the request
+      var fps = F.fps, bestV = -1, bestB = bpm;
+      for (var s = 0; s <= 20; s++) {
+        var b = bpm * (1 + 0.00045 * ((s & 1) ? -(s + 1) / 2 : s / 2));
+        var v = bestPhase(auto.ds, 60 * fps / b, 0.5).val;
+        if (v > bestV) { bestV = v; bestB = b; }
+      }
+      return fitBeats(res, auto.ds, fps, O.onsets, bestB, { lo: 60 / (bpm * 1.005), hi: 60 / (bpm * 0.995) });
+    }
+
+    function manualBpm(v) {
+      return (typeof v === 'number' && isFinite(v) && v >= 40 && v <= 300) ? v : null;
     }
 
     // ------------------------------------------------------------------
@@ -1032,6 +1060,9 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
 
     function assignLanes(ev, cfg, rng) {
       var st = { hist: [], usage: [1, 1, 1, 1, 1, 1], usageSum: 6 };
+      var handCnt = [0, 0];            // cumulative notes per hand (chord = one each)
+      var runHand = -1, runLen = 0;    // current run of free single notes on one hand
+      var balK = 3.5;                  // weight of the whole-chart hand-balance term
       var nextOK = [-1e9, -1e9, -1e9, -1e9, -1e9, -1e9];
       var holdHand = -1, holdEnd = -1e9;
       var notes = [];
@@ -1044,6 +1075,7 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
         st.usage[L] += 1;
         var s = 0; for (q = 0; q < 6; q++) s += st.usage[q];
         st.usageSum = s;
+        handCnt[hand(L)]++;
         var note = { t: e.t, lane: L, type: isHold ? 'hold' : isFlick ? 'flick' : 'tap' };
         if (isHold) note.dur = e.dur;
         notes.push(note);
@@ -1067,24 +1099,39 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
             place(bl, e, false, false);
             place(br, e, false, false);
             st.hist.push({ t: e.t, lanes: [bl, br], pitch: e.pitch });
+            runHand = 2; runLen = 1;         // a chord continues a run on either hand
             continue;
           }
         }
         bestC = Infinity; bl = -1;
+        // a hold pushes every note inside its span to the other hand: choose the
+        // hold hand so that the whole-chart hand balance stays even
+        var holdBal = null;
+        var imb = (handCnt[0] - handCnt[1]) / Math.max(24, handCnt[0] + handCnt[1]);
+        if (e.hold && block < 0) {
+          var m = 0;
+          for (var j = i + 1; j < ev.length && ev[j].t < e.t + e.dur + 0.08; j++) m++;
+          var D = handCnt[0] - handCnt[1];
+          holdBal = [Math.abs(D + 1 - m), Math.abs(D - 1 + m)];
+        }
         for (L = 0; L < 6; L++) {
           if (block >= 0 && hand(L) === block) continue;
           if (!free(L, e.t)) continue;
-          if (e.hold) {
-            // hold lane must stay clear for its whole duration: fine by construction
-          }
           var c = laneCost(L, e, st, rng, 0.27);
           if (e.hold && st.lastHoldHand !== undefined && hand(L) === st.lastHoldHand) c += 0.2;
+          if (holdBal) c += 0.12 * holdBal[hand(L)];
+          else c += balK * (hand(L) === 0 ? imb : -imb);
+          // cap runs of free single notes on one hand (hard/expert 3, normal 4)
+          if (cfg.handRun && block < 0 && runLen >= cfg.handRun && (hand(L) === runHand || runHand === 2)) c += 2;
           if (c < bestC) { bestC = c; bl = L; }
         }
         if (bl < 0) continue; // unplayable -> drop
         var isHold = e.hold && block < 0;
         place(bl, e, isHold, e.flick && !isHold);
         if (isHold) { holdHand = hand(bl); holdEnd = e.t + e.dur; st.lastHoldHand = holdHand; }
+        if (block >= 0) { runHand = -1; runLen = 0; }       // forced by a hold on the other hand
+        else if (hand(bl) === runHand || runHand === 2) { runHand = hand(bl); runLen++; }
+        else { runHand = hand(bl); runLen = 1; }
         st.hist.push({ t: e.t, lanes: [bl], pitch: e.pitch });
         if (st.hist.length > 8) st.hist.shift();
       }
@@ -1287,11 +1334,12 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
       for (var i = 0; i < DIFFS.length; i++) {
         charts[DIFFS[i]] = { version: 1, difficulty: DIFFS[i], level: CFG[DIFFS[i]].level[0], notes: [] };
       }
-      return { bpm: 120, offset: 0, duration: duration, previewStart: 0, charts: charts };
+      return { bpm: 120, bpmAuto: 120, offset: 0, duration: duration, previewStart: 0, charts: charts };
     }
 
     function* analyzeIter(samples, sampleRate, opts) {
       opts = opts || {};
+      var manual = manualBpm(opts.bpm);
       yield { p: 0, label: '오디오 준비 중' };
       var sr = sampleRate || SR;
       var duration = samples.length / sr;
@@ -1304,7 +1352,9 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
       peak = percentileOf(absVals, 0.9995);
       if (!(peak > 1e-6) || duration < 2) {
         yield { p: 1, label: '완료' };
-        return emptyAnalysis(duration);
+        var empty = emptyAnalysis(duration);
+        if (manual !== null) empty.bpm = Math.round(manual * 1000) / 1000;
+        return empty;
       }
       if (Math.abs(peak - 1) > 1e-3) {
         var g = 1 / peak, y = new Float32Array(x.length);
@@ -1319,7 +1369,8 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
       var O = detectOnsets(F);
       analyzeSustain(F, O.onsets);
       yield { p: 0.64, label: '템포 추정 중' };
-      var tempo = estimateTempo(F, O);
+      var autoTempo = estimateTempo(F, O);
+      var tempo = manual !== null ? overrideTempo(autoTempo, F, O, manual) : autoTempo;
       yield { p: 0.7, label: '박자 정렬 중' };
       var grid = makeGrid(tempo, O.onsets, duration);
       grid.barPhase = estimateBarPhase(F, O, grid);
@@ -1359,6 +1410,7 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
       if (offset < 0) offset += grid.T;
       var out = {
         bpm: bpm,
+        bpmAuto: Math.round(autoTempo.bpm * 1000) / 1000,
         offset: Math.round(offset * 10000) / 10000,
         duration: duration,
         previewStart: preview,
@@ -1368,7 +1420,7 @@ typeof window !== 'undefined' && (window.PB = window.PB || {});
         out.debug = {
           onsets: O.onsets.map(function (o) { return o.t; }),
           onsetInfo: O.onsets,
-          tempo: { bpm: tempo.bpm, period: tempo.period, phase: tempo.phase, candidates: tempo.candidates, rTest: tempo.rTest, fitCount: tempo.fitCount },
+          tempo: { bpm: tempo.bpm, period: tempo.period, phase: tempo.phase, candidates: tempo.candidates, rTest: tempo.rTest, fitCount: tempo.fitCount, manual: !!tempo.manual, autoBpm: autoTempo.bpm },
           grid: { T: grid.T, a: grid.a, barPhase: grid.barPhase, corrApplied: grid.corrApplied },
           noteStart: noteStart, noteEnd: noteEnd, activeDur: activeDur, busy: busy, rate: rate,
           firstActive: O.firstActive, lastActive: O.lastActive, info: info

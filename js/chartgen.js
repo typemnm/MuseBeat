@@ -1,7 +1,8 @@
 window.PB = window.PB || {};
 /*
  * PRISMA BEAT — ChartGen (browser wrapper)
- * PB.ChartGen.generate(audioBuffer, { onProgress(p, label) }) -> Promise<Analysis>
+ * PB.ChartGen.generate(audioBuffer, { bpm, onProgress(p, label) }) -> Promise<Analysis>
+ *  opts.bpm (optional, 40..300): manual tempo, forwarded to the core on both paths
  *  1. mono downmix (+ resample to 22050 Hz) on the main thread
  *  2. analysis in a Blob inline Web Worker whose source is assembled from
  *     PB.ChartGenCore.__source() (works in the single-file build too)
@@ -56,6 +57,7 @@ window.PB = window.PB || {};
       if (d.type !== 'analyze') return;
       try {
         var res = PB.ChartGenCore.analyze(d.samples, d.sampleRate, {
+          bpm: d.bpm,
           onProgress: function (p, label) {
             if (p - lastP >= 0.01 || p >= 1) {
               lastP = p;
@@ -79,7 +81,7 @@ window.PB = window.PB || {};
     return workerSrcCache;
   }
 
-  function runWorker(prep, onProgress) {
+  function runWorker(prep, bpm, onProgress) {
     return new Promise(function (resolve, reject) {
       var url = null, worker = null, timer = null, settled = false, sent = false;
       function cleanup() {
@@ -115,7 +117,7 @@ window.PB = window.PB || {};
           if (timer) { clearTimeout(timer); timer = null; }
           sent = true;
           // transfer the sample buffer (zero copy)
-          worker.postMessage({ type: 'analyze', samples: prep.samples, sampleRate: prep.sampleRate }, [prep.samples.buffer]);
+          worker.postMessage({ type: 'analyze', samples: prep.samples, sampleRate: prep.sampleRate, bpm: bpm }, [prep.samples.buffer]);
         } else if (d.type === 'progress') {
           onProgress(d.p, d.label);
         } else if (d.type === 'done') {
@@ -129,10 +131,10 @@ window.PB = window.PB || {};
     });
   }
 
-  function runMainThread(prep, onProgress) {
+  function runMainThread(prep, bpm, onProgress) {
     return new Promise(function (resolve, reject) {
       var it;
-      try { it = core().analyzeIter(prep.samples, prep.sampleRate, {}); } catch (e) { reject(e); return; }
+      try { it = core().analyzeIter(prep.samples, prep.sampleRate, { bpm: bpm }); } catch (e) { reject(e); return; }
       function step() {
         var t0 = now();
         try {
@@ -164,6 +166,8 @@ window.PB = window.PB || {};
       try { opts.onProgress(p, label); } catch (e) { /* listener errors must not break analysis */ }
     }
     var mapped = function (p, label) { report(0.05 + 0.95 * p, label); };
+    // only plain numbers are forwarded (structured-clone safe); range checks are done by the core
+    var bpm = typeof opts.bpm === 'number' ? opts.bpm : undefined;
 
     return new Promise(function (resolve, reject) {
       if (!audioBuffer || !audioBuffer.length || typeof audioBuffer.getChannelData !== 'function') {
@@ -188,14 +192,14 @@ window.PB = window.PB || {};
           if (!p2.samples.length || (reason && reason.dataTransferred)) {
             try { p2 = prepare(audioBuffer); } catch (e) { reject(e); return; }
           }
-          runMainThread(p2, mapped).then(function (a) { finish('main', a); }, reject);
+          runMainThread(p2, bpm, mapped).then(function (a) { finish('main', a); }, reject);
         }
 
         if (opts.forceMainThread || api.forceMainThread || !canUseWorker()) {
           fallback(null);
           return;
         }
-        runWorker(prep, mapped).then(function (a) { finish('worker', a); }, function (err) { fallback(err); });
+        runWorker(prep, bpm, mapped).then(function (a) { finish('worker', a); }, function (err) { fallback(err); });
       }, 0);
     });
   }

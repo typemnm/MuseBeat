@@ -55,6 +55,29 @@ window.PB = window.PB || {};
     return Promise.resolve(ctx);
   };
 
+  /*
+   * 지금 귀에 들리는 소리의 AudioContext 시각(초). ctx.currentTime / start(when)과 같은 축이며
+   * getOutputTimestamp로 출력 지연을 반영한다(Game._ctxNow와 같은 계산). ctx가 없으면 0.
+   * 50ms 미만의 역행은 직전 값으로 고정(단조 증가).
+   */
+  var lastNow = -1e9;
+  A.now = function () {
+    var ctx = A.ctx;
+    if (!ctx) return 0;
+    var t;
+    var ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
+    if (ts && ts.performanceTime > 0 && ts.contextTime > 0) {
+      t = ts.contextTime + (performance.now() - ts.performanceTime) / 1000;
+      var ct = ctx.currentTime;
+      if (t > ct + 0.05 || t < ct - 0.5) t = ct - (ctx.outputLatency || ctx.baseLatency || 0);
+    } else {
+      t = ctx.currentTime - (ctx.outputLatency || ctx.baseLatency || 0);
+    }
+    if (t < lastNow && lastNow - t < 0.05) t = lastNow;
+    lastNow = t;
+    return t;
+  };
+
   A.decode = function (arrayBuffer) {
     var ctx = createCtx();
     if (!ctx) return Promise.reject(new Error('Web Audio API를 지원하지 않는 브라우저입니다.'));

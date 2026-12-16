@@ -4,7 +4,8 @@ window.PB = window.PB || {};
 
   /*
    * IndexedDB 'prisma-beat'
-   *   songs    : metadata only (fast listSongs)  {id,title,artist,bpm,duration,previewStart,levels,best,offsetMs,addedAt,fileName,fileType}
+   *   songs    : metadata only (fast listSongs)  {id,title,artist,bpm,bpmAuto,bpmOverride,duration,previewStart,levels,noteCounts,best,offsetMs,addedAt,fileName,fileType}
+   *              bpmOverride: Number(40..300) | null — tempo forced on chart (re)generation; bpmAuto: analysis.bpmAuto | null
    *   audio    : {id, data:ArrayBuffer, type}  (raw file bytes; stored as ArrayBuffer for maximum compatibility, returned as Blob)
    *   analysis : {id, analysis}
    */
@@ -73,11 +74,22 @@ window.PB = window.PB || {};
     });
     return {
       bpm: an && typeof an.bpm === 'number' ? an.bpm : 0,
+      bpmAuto: an && typeof an.bpmAuto === 'number' && isFinite(an.bpmAuto) ? an.bpmAuto : null,
       duration: an && typeof an.duration === 'number' ? an.duration : 0,
       previewStart: an && typeof an.previewStart === 'number' ? an.previewStart : 0,
       levels: levels,
       noteCounts: notes
     };
+  }
+
+  function validBpm(v) { return typeof v === 'number' && isFinite(v) && v >= 40 && v <= 300 ? v : null; }
+
+  /** fills fields added after v1.0 so older records look like new ones */
+  function normMeta(m) {
+    if (!m) return m;
+    m.bpmOverride = validBpm(m.bpmOverride);
+    if (typeof m.bpmAuto !== 'number' || !isFinite(m.bpmAuto)) m.bpmAuto = null;
+    return m;
   }
 
   function emptyBest() { var b = {}; DIFFS.forEach(function (d) { b[d] = null; }); return b; }
@@ -129,6 +141,7 @@ window.PB = window.PB || {};
       meta.artist = String(opts.artist || '');
       meta.best = emptyBest();
       meta.offsetMs = 0;
+      meta.bpmOverride = validBpm(opts.bpmOverride);
       meta.addedAt = Date.now();
       meta.fileName = (blob && blob.name) || opts.fileName || '';
       meta.fileType = (blob && blob.type) || '';
@@ -145,13 +158,13 @@ window.PB = window.PB || {};
       if (!db) return Object.keys(memory.songs).map(function (k) { return clone(memory.songs[k]); });
       return reqP(db.transaction('songs', 'readonly').objectStore('songs').getAll());
     }).then(function (arr) {
-      arr = arr || [];
+      arr = (arr || []).map(normMeta);
       arr.sort(function (a, b) { return (a.addedAt || 0) - (b.addedAt || 0); });
       return arr;
     });
   }
 
-  function getMeta(id) { return getOne('songs', id); }
+  function getMeta(id) { return getOne('songs', id).then(normMeta); }
 
   function getAudioBlob(id) {
     return getOne('audio', id).then(function (rec) {
@@ -175,7 +188,7 @@ window.PB = window.PB || {};
     });
   }
 
-  /** patch may contain title, artist, offsetMs, best, analysis (→ derived meta refreshed). */
+  /** patch may contain title, artist, offsetMs, bpmOverride (Number 40..300 | null), best, analysis (→ derived meta refreshed). */
   function updateSong(id, patch) {
     patch = patch || {};
     return getMeta(id).then(function (meta) {
@@ -183,7 +196,7 @@ window.PB = window.PB || {};
       var writes = {};
       Object.keys(patch).forEach(function (k) {
         if (k === 'analysis' || k === 'audioBlob' || k === 'id') return;
-        meta[k] = clone(patch[k]);
+        meta[k] = k === 'bpmOverride' ? validBpm(patch[k]) : clone(patch[k]);
       });
       if (patch.analysis) {
         var d = metaFromAnalysis(patch.analysis);

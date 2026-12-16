@@ -110,7 +110,8 @@ async function addFilesViaPicker(page, files) {
 
 (async () => {
   console.log(`PRISMA BEAT shell test — mode: ${MODE}\n  page: ${URL}`);
-  const browser = await chromium.launch();
+  // UTF-8 locale: under a bare C locale Chromium replaces non-ASCII download names with "download"
+  const browser = await chromium.launch({ env: Object.assign({}, process.env, { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' }) });
   const context = await browser.newContext({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
   const page = await context.newPage();
   const errors = [];
@@ -326,6 +327,95 @@ async function addFilesViaPicker(page, files) {
     await page.mouse.move(5, 5);
     await shot(page, '13-settings');
 
+    // ---------- offset calibration ----------
+    console.log('\n[offset calibration]');
+    const calc = await page.evaluate(() => {
+      const clicks = []; for (let i = 0; i < 24; i++) clicks.push(10 + i * 0.6);
+      const meas = clicks.slice(4, 20);
+      const f = PB.Core.calibrateOffset;
+      return {
+        late: f(meas.map((c) => c + 0.035), clicks),
+        early: f(meas.map((c) => c - 0.02), clicks),
+        outl: f(meas.map((c, i) => c + (i < 2 ? 0.25 : i === 2 ? -0.29 : 0.03)), clicks),
+        few: f(meas.slice(0, 5).map((c) => c + 0.03), clicks),
+        none: f([], clicks)
+      };
+    });
+    check('calib maths: late taps by 35ms → +35', calc.late && calc.late.suggestedMs === 35 && calc.late.medianMs === 35 && calc.late.spreadMs === 0, calc.late);
+    check('calib maths: early taps by 20ms → -20', calc.early && calc.early.suggestedMs === -20, calc.early);
+    check('calib maths: outliers (>200ms) dropped', calc.outl && calc.outl.suggestedMs === 30 && calc.outl.dropped === 3 && calc.outl.used === 13, calc.outl);
+    check('calib maths: too few taps → null', calc.few === null && calc.none === null, [calc.few, calc.none]);
+
+    // simulated run: taps dispatched a fixed time after each click on the shared audio clock
+    const tapRun = (from, to, lateMs) => page.evaluate(async ([from, to, late]) => {
+      const now = () => PB.Audio.now();
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      for (let k = from; k < to; k++) {
+        let c;
+        for (;;) {
+          const d = PB.UI._debug().calib;
+          if (!d || d.phase !== 'running') return 'stopped at ' + k;
+          c = d.clicks[k]; if (c != null) break;
+          await wait(5);
+        }
+        while (now() < c + late / 1000) await wait(1);
+        document.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true, cancelable: true }));
+      }
+      return 'ok';
+    }, [from, to, lateMs]);
+    const calibState = async () => (await dbg(page)).calib;
+    await page.click('.set-row[data-key="calibrate"]');
+    await sleep(400);
+    check('calibration modal opens', await page.isVisible('.calib-pad'));
+    await shot(page, '25-calib-ready');
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => { const c = PB.UI._debug().calib; return c && c.phase === 'running' && c.clicks.length > 0; }, null, { timeout: 5000 });
+    let tr = await tapRun(0, 9, 40);
+    await shot(page, '26-calib-running');
+    tr = tr === 'ok' ? await tapRun(9, 20, 40) : tr;
+    check('simulated taps delivered', tr === 'ok', tr);
+    await page.waitForFunction(() => { const c = PB.UI._debug().calib; return c && c.phase === 'result'; }, null, { timeout: 3000 }).catch(() => {});
+    let cs = await calibState();
+    check('calibration shows a result', cs && cs.phase === 'result' && cs.result, cs);
+    check('clicks stopped after measuring', cs && !cs.timers && cs.nodes === 0, cs && [cs.timers, cs.nodes]);
+    const sug = cs && cs.result ? cs.result.suggestedMs : NaN;
+    check('taps 40ms late → suggestion ≈ +40ms', sug >= 35 && sug <= 65, cs && cs.result);
+    await shot(page, '27-calib-result');
+    await page.click('.modal-actions .btn-primary'); // 적용
+    await sleep(350);
+    s = await page.evaluate(() => PB.Core.settings);
+    check('적용 sets audioOffsetMs', s.audioOffsetMs === sug, [s.audioOffsetMs, sug]);
+    check('offset row repainted', (await page.textContent('.set-row[data-key="audioOffsetMs"] .set-value')).startsWith('+' + sug), await page.textContent('.set-row[data-key="audioOffsetMs"] .set-value'));
+    check('calibration closed and cleaned up', (await calibState()) === null && (await dbg(page)).modals === 0);
+    // all taps far off → failure message + 다시 측정
+    await page.click('.set-row[data-key="calibrate"]');
+    await sleep(350);
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => { const c = PB.UI._debug().calib; return c && c.phase === 'running' && c.clicks.length > 0; }, null, { timeout: 5000 });
+    await tapRun(0, 20, 250);
+    await page.waitForFunction(() => { const c = PB.UI._debug().calib; return c && c.phase === 'fail'; }, null, { timeout: 3000 }).catch(() => {});
+    cs = await calibState();
+    check('too few valid taps → no value, retry offered', cs && cs.phase === 'fail' && !cs.result && await page.isVisible('.calib-fail') &&
+      (await page.textContent('.modal-actions .btn-primary')).includes('다시 측정'), cs);
+    await shot(page, '28-calib-fail');
+    await page.click('.modal-actions .btn-primary'); // 다시 측정
+    await page.waitForFunction(() => { const c = PB.UI._debug().calib; return c && c.phase === 'running'; }, null, { timeout: 3000 }).catch(() => {});
+    check('다시 측정 restarts the clicks', ((await calibState()) || {}).phase === 'running');
+    await page.keyboard.press('Escape');
+    await sleep(300);
+    check('Esc closes calibration and cleans up', (await calibState()) === null && (await dbg(page)).modals === 0);
+    check('cancelled calibration keeps the offset', (await page.evaluate(() => PB.Core.settings.audioOffsetMs)) === sug);
+    // leaving the screen while measuring also cleans up
+    await page.click('.set-row[data-key="calibrate"]');
+    await sleep(300);
+    await page.keyboard.press('Space');
+    await sleep(500);
+    await page.evaluate(() => PB.UI.show('title', 'none'));
+    await sleep(300);
+    check('leaving settings closes calibration', (await calibState()) === null && (await dbg(page)).modals === 0);
+    await page.evaluate(() => { PB.Core.settings.audioOffsetMs = 0; PB.Core.saveSettings(); PB.UI.show('settings', 'none'); });
+    await sleep(300);
+
     // ---------- persistence across reload ----------
     console.log('\n[persistence]');
     await page.reload();
@@ -393,6 +483,169 @@ async function addFilesViaPicker(page, files) {
     d = await dbg(page);
     check('regenerate resets bests', DIFFS().every((k) => !d.songs[d.sel].best[k]), d.songs[d.sel].best);
 
+    // ---------- BPM adjust ----------
+    console.log('\n[bpm adjust]');
+    await page.evaluate(() => {
+      window.__genCalls = [];
+      const orig = PB.ChartGen.generate;
+      PB.ChartGen.generate = function (buf, o) {
+        window.__genCalls.push(o && Object.prototype.hasOwnProperty.call(o, 'bpm') ? o.bpm : 'none');
+        return orig.apply(this, arguments);
+      };
+    });
+    const selId = async () => (await dbg(page)).songs[(await dbg(page)).sel].id;
+    const metaOf = async (id) => page.evaluate((id) => PB.Storage.getMeta(id), id);
+    const lastGen = () => page.evaluate(() => window.__genCalls[window.__genCalls.length - 1]);
+    const fmtBpm = (v) => String(Math.round(v * 100) / 100);
+    async function openMenuAct(act) {
+      await page.keyboard.press('KeyM'); await sleep(300);
+      await page.click(`.menu-list [data-act="${act}"]`); await sleep(350);
+    }
+    async function finishJobs() { await waitJobsDone(page); await sleep(150); await page.keyboard.press('Enter'); await sleep(450); }
+    async function giveBest(id) {
+      await page.evaluate(async (id) => {
+        await PB.Storage.saveScore(id, 'normal', { score: 900000, rank: 'A', fullCombo: false, allPerfect: false, accuracy: 93, maxCombo: 20 });
+        await PB.UI.refreshLibrary(id);
+      }, id);
+    }
+    const songId = await selId();
+    let meta0 = await metaOf(songId);
+    check('listSongs/getMeta expose bpmOverride (null by default)', meta0.bpmOverride === null &&
+      (await page.evaluate(async () => (await PB.Storage.listSongs()).every((x) => 'bpmOverride' in x))), meta0.bpmOverride);
+    await giveBest(songId);
+    await openMenuAct('bpm');
+    check('BPM modal opens', await page.isVisible('.bpm-opts'));
+    check('BPM modal shows current BPM', (await page.textContent('#bpm-cur')).startsWith(fmtBpm(meta0.bpm)), await page.textContent('#bpm-cur'));
+    check('confirm disabled until a value is chosen', await page.isDisabled('#bpm-ok'));
+    const useDouble = meta0.bpm * 2 <= 300;
+    const target1 = Math.round(meta0.bpm * (useDouble ? 2 : 0.5) * 100) / 100;
+    if (useDouble) { await pressKey(page, 'ArrowRight'); await page.keyboard.press('Enter'); } // keyboard: ÷2 → ×2, pick
+    else { await page.keyboard.press('Enter'); }
+    await sleep(150);
+    check('keyboard picks ' + (useDouble ? '×2' : '÷2'), await page.isVisible(`[data-pick="${useDouble ? 'double' : 'half'}"].picked`) && !(await page.isDisabled('#bpm-ok')));
+    await shot(page, '20-bpm-modal');
+    await page.click('#bpm-ok');
+    await finishJobs();
+    check('×2/÷2 regenerates with that bpm', (await lastGen()) === target1, [await lastGen(), target1]);
+    let meta1 = await metaOf(songId);
+    check('bpmOverride persisted', meta1.bpmOverride === target1, meta1.bpmOverride);
+    if (!REAL) check('analysis uses the forced bpm', Math.abs(meta1.bpm - target1) / target1 < 0.005, meta1.bpm);
+    else console.log(`    (real chartgen returned bpm ${meta1.bpm} for forced ${target1})`);
+    check('BPM regen resets bests', DIFFS().every((k) => !meta1.best[k]), meta1.best);
+    check('override chip shown', await page.isVisible('#detail-chips .bpm-ovr') && (await page.textContent('#detail-chips .bpm-ovr')).includes(fmtBpm(target1)));
+    await shot(page, '20b-bpm-chip');
+    // plain regeneration keeps the stored override
+    await openMenuAct('regen');
+    check('regen confirm mentions the manual BPM', (await page.textContent('.modal-body')).includes(fmtBpm(target1)));
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Enter');
+    await finishJobs();
+    check('plain regen passes the stored override', (await lastGen()) === target1, await lastGen());
+    check('override kept after plain regen', (await metaOf(songId)).bpmOverride === target1);
+    // direct input (+ out-of-range ÷2/×2 disabled, invalid input rejected)
+    await openMenuAct('bpm');
+    const cur2 = (await metaOf(songId)).bpm;
+    check('÷2/×2 disabled exactly when out of 40..300', (await page.isDisabled('[data-pick="double"]')) === !(cur2 * 2 <= 300) &&
+      (await page.isDisabled('[data-pick="half"]')) === !(cur2 / 2 >= 40), cur2);
+    await page.click('#bpm-input');
+    await page.fill('#bpm-input', '20');
+    await sleep(100);
+    check('invalid BPM input disables confirm', (await page.isDisabled('#bpm-ok')) && (await page.isVisible('.bpm-target.bad')));
+    await shot(page, '20c-bpm-invalid');
+    await page.fill('#bpm-input', '174.5');
+    await sleep(100);
+    check('valid BPM input enables confirm', !(await page.isDisabled('#bpm-ok')));
+    await page.keyboard.press('Enter'); // submit from the text field
+    await finishJobs();
+    check('direct input regenerates with 174.5', (await lastGen()) === 174.5, await lastGen());
+    check('direct input persisted', (await metaOf(songId)).bpmOverride === 174.5);
+    // auto-detect clears the override
+    await openMenuAct('bpm');
+    await page.click('[data-pick="auto"]');
+    await page.click('#bpm-ok');
+    await finishJobs();
+    check('자동 감지 regenerates without bpm', (await lastGen()) === 'none', await lastGen());
+    check('자동 감지 clears bpmOverride', (await metaOf(songId)).bpmOverride === null);
+    check('override chip hidden after 자동 감지', !(await page.isVisible('#detail-chips .bpm-ovr')));
+
+    // ---------- chart export ----------
+    console.log('\n[chart export / import]');
+    const metaE = await metaOf(songId);
+    const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 5000 }), openMenuAct('export')]);
+    const ex = JSON.parse(fs.readFileSync(await dl.path(), 'utf8'));
+    check('export file name = "artist - title.pbchart.json"', dl.suggestedFilename() === `${metaE.artist} - ${metaE.title}.pbchart.json`, dl.suggestedFilename());
+    check('export shape', ex.format === 'prisma-beat-chart' && ex.version === 1 && ex.title === metaE.title && ex.artist === metaE.artist &&
+      ex.duration === metaE.duration && ex.bpmOverride === null && ex.offsetMs === metaE.offsetMs && !('audioBlob' in ex) &&
+      DIFFS().every((k) => ex.analysis.charts[k] && Array.isArray(ex.analysis.charts[k].notes)), Object.keys(ex));
+    const fname = await page.evaluate(() => PB.Core.chartFileName('a/b:c*?"<x>|', ' Art\\ist\n '));
+    check('export file name is sanitised', !/[\\/:*?"<>|\n]/.test(fname.replace(/\.pbchart\.json$/, '')) && fname.endsWith('.pbchart.json'), fname);
+
+    // ---------- chart import ----------
+    const snap = async () => JSON.stringify(await page.evaluate(async (id) => [await PB.Storage.getMeta(id), await PB.Storage.getAnalysis(id)], songId));
+    const clone = (o) => JSON.parse(JSON.stringify(o));
+    const good = clone(ex);
+    good.title = 'HACKED <img src=x onerror=alert(1)>';
+    good.analysis.bpm = 150;
+    good.analysis.junk = { evil: true };
+    good.analysis.charts.easy.notes = [
+      { t: 2, lane: 0, type: 'tap', evil: '<b>x</b>' },
+      { t: 2.5, lane: 5, type: 'flick' },
+      { t: 3, lane: 2, type: 'hold', dur: 0.8 }
+    ];
+    await giveBest(songId);
+    const [fc] = await Promise.all([page.waitForEvent('filechooser', { timeout: 5000 }), openMenuAct('import')]);
+    await fc.setFiles({ name: 'good.pbchart.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(good)) });
+    await page.waitForSelector('.modal .modal-actions .btn-primary');
+    await sleep(300);
+    await shot(page, '22-import-confirm');
+    await page.click('.modal-actions .btn-primary');
+    await sleep(600);
+    const afterImp = await page.evaluate(async (id) => [await PB.Storage.getMeta(id), await PB.Storage.getAnalysis(id)], songId);
+    check('import replaces charts (unknown keys dropped)', JSON.stringify(afterImp[1].charts.easy.notes) ===
+      JSON.stringify([{ t: 2, lane: 0, type: 'tap' }, { t: 2.5, lane: 5, type: 'flick' }, { t: 3, lane: 2, type: 'hold', dur: 0.8 }]) &&
+      !('junk' in afterImp[1]) && afterImp[1].bpm === 150, afterImp[1].charts.easy.notes);
+    check('import keeps title/artist', afterImp[0].title === metaE.title && afterImp[0].artist === metaE.artist, afterImp[0].title);
+    check('import resets best records', DIFFS().every((k) => !afterImp[0].best[k]), afterImp[0].best);
+    check('import refreshes derived meta', afterImp[0].bpm === 150 && afterImp[0].noteCounts.easy === 3, [afterImp[0].bpm, afterImp[0].noteCounts]);
+    check('import success toast', await page.isVisible('.toast.ok'));
+
+    // invalid files: each shows an error and leaves the stored song unchanged
+    const base = clone(good);
+    base.analysis.charts.easy.notes = good.analysis.charts.easy.notes.map((n) => { const o = clone(n); delete o.evil; return o; });
+    const mut = (fn) => { const o = clone(base); fn(o); return JSON.stringify(o); };
+    const BAD = [
+      ['bad JSON', '{"format": "prisma-beat-chart", ', 'JSON'],
+      ['wrong format', mut((o) => { o.format = 'other-game-chart'; }), 'PRISMA BEAT 채보 파일이 아니에요'],
+      ['wrong version', mut((o) => { o.version = 2; }), '버전'],
+      ['lane 9', mut((o) => { o.analysis.charts.easy.notes[1].lane = 9; }), '레인'],
+      ['unsorted notes', mut((o) => { o.analysis.charts.easy.notes.reverse(); }), '정렬'],
+      ['NaN t', mut((o) => { o.analysis.charts.easy.notes[0].t = NaN; }), '시각(t)'],
+      ['missing chart', mut((o) => { delete o.analysis.charts.expert; }), 'EXPERT 채보가 없어요'],
+      ['hold without dur', mut((o) => { delete o.analysis.charts.easy.notes[2].dur; }), '홀드'],
+      ['note past song end', mut((o) => { o.analysis.charts.easy.notes[2].t = 999; }), '곡 길이'],
+      ['over 5 MB', '{"pad":"' + 'x'.repeat(5 * 1024 * 1024) + '"}', '5MB']
+    ];
+    const snapBefore = await snap();
+    for (const [label, text, expect] of BAD) {
+      await page.evaluate(() => { document.querySelector('#toast-root').innerHTML = ''; });
+      await page.setInputFiles('#chart-input', { name: 'bad.pbchart.json', mimeType: 'application/json', buffer: Buffer.from(text) });
+      await sleep(350);
+      const msg = await page.evaluate(() => { const t = document.querySelector('#toast-root .toast.err:last-child'); return t ? t.textContent : ''; });
+      if (label === 'lane 9') await shot(page, '23-import-error');
+      check(`import rejects ${label}`, msg.includes(expect) && (await snap()) === snapBefore && (await dbg(page)).modals === 0, msg);
+    }
+    // duration mismatch → confirmation; cancelling leaves the song unchanged
+    await page.setInputFiles('#chart-input', { name: 'long.pbchart.json', mimeType: 'application/json',
+      buffer: Buffer.from(mut((o) => { o.analysis.duration += 5; })) });
+    await page.waitForSelector('.modal .modal-warn', { timeout: 3000 }).catch(() => {});
+    await sleep(300);
+    check('duration mismatch asks for confirmation (취소 focused)', await page.isVisible('.modal .modal-warn') &&
+      (await page.evaluate(() => document.activeElement && document.activeElement.textContent)) === '취소');
+    await shot(page, '24-import-mismatch');
+    await page.click('.modal-actions .btn:first-child'); // 취소
+    await sleep(300);
+    check('cancelled mismatch import leaves song unchanged', (await snap()) === snapBefore && (await dbg(page)).modals === 0);
+
     // delete
     const before = d.songs.length;
     await page.keyboard.press('KeyM');
@@ -450,6 +703,9 @@ async function addFilesViaPicker(page, files) {
     await page.keyboard.press('KeyM');
     await sleep(350);
     await shot(page, '14-song-menu');
+    await page.click('.menu-list [data-act="bpm"]');
+    await sleep(350);
+    await shot(page, '20-bpm-modal');
     await page.keyboard.press('Escape');
     await sleep(250);
     if (STUB) {
@@ -472,6 +728,11 @@ async function addFilesViaPicker(page, files) {
     await waitScreen(page, 'settings');
     await sleep(200);
     await shot(page, '13-settings');
+    await page.click('.set-row[data-key="calibrate"]');
+    await sleep(350);
+    await shot(page, '25-calib-ready');
+    await page.keyboard.press('Escape');
+    await sleep(250);
     await page.keyboard.press('Escape');
     await waitScreen(page, 'select');
     check('Esc from settings returns to select', (await dbg(page)).screen === 'select');

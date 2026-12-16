@@ -68,14 +68,16 @@ function renderSong() {
 }
 
 // In-page: run generate and collect diagnostics.
-function runGenerate(mode) {
+function runGenerate(mode, bpm) {
   if (mode === 'noWorker') { window.Worker = undefined; }
   if (mode === 'throwingWorker') { window.Worker = function () { throw new Error('blocked'); }; }
   return renderSong().then(function (buf) {
     var prog = [], ticks = [], last = performance.now(), maxGap = 0;
     var iv = setInterval(function () { var n = performance.now(); maxGap = Math.max(maxGap, n - last); last = n; ticks.push(n); }, 10);
     var t0 = performance.now();
-    return PB.ChartGen.generate(buf, { onProgress: function (p, l) { prog.push([p, l]); } }).then(function (a) {
+    var opts = { onProgress: function (p, l) { prog.push([p, l]); } };
+    if (bpm !== undefined) opts.bpm = bpm;
+    return PB.ChartGen.generate(buf, opts).then(function (a) {
       clearInterval(iv);
       var errs = {};
       ['easy', 'normal', 'hard', 'expert'].forEach(function (d) { errs[d] = PB.ChartGenCore.validateChart(a.charts[d], a.duration); });
@@ -109,11 +111,12 @@ function makePages() {
   try {
     var runs = [
       ['src', 'worker'], ['src', 'noWorker'], ['src', 'throwingWorker'],
-      ['inline', 'worker'], ['inline', 'noWorker']
+      ['inline', 'worker'], ['inline', 'noWorker'],
+      ['src', 'worker', 240], ['src', 'noWorker', 240]   // manual BPM override on both paths
     ];
     for (var i = 0; i < runs.length; i++) {
-      var pageKind = runs[i][0], mode = runs[i][1];
-      var label = pageKind + '/' + mode;
+      var pageKind = runs[i][0], mode = runs[i][1], reqBpm = runs[i][2];
+      var label = pageKind + '/' + mode + (reqBpm ? '/bpm' + reqBpm : '');
       console.log('\n[' + label + ']');
       var page = await browser.newPage();
       var consoleErrors = [];
@@ -128,15 +131,21 @@ function makePages() {
       });
       check(hasApi, label + ': PB.ChartGen / PB.ChartGenCore exposed');
       var r = await page.evaluate('(function () {\n' + renderSong.toString() + '\n' + runGenerate.toString() +
-        '\nreturn runGenerate(' + JSON.stringify(mode) + ');\n})()')
+        '\nreturn runGenerate(' + JSON.stringify(mode) + ', ' + JSON.stringify(reqBpm) + ');\n})()')
         .catch(function (e) { return { error: String(e) }; });
       if (r.error) { check(false, label + ': generate threw ' + r.error); await page.close(); continue; }
       results[label] = r;
       var a = r.analysis;
       var wantPath = mode === 'worker' ? 'worker' : 'main';
       check(r.path === wantPath, label + ': execution path ' + r.path + ' (expected ' + wantPath + ')');
-      check(Math.abs(a.bpm - 120) / 120 < 0.02, label + ': bpm ' + a.bpm);
-      var P = 0.5, ph = ((a.offset - 0.6) % P + P * 1.5) % P - P / 2;
+      if (reqBpm) {
+        check(Math.abs(a.bpm - reqBpm) / reqBpm <= 0.005, label + ': overridden bpm ' + a.bpm + ' within 0.5% of ' + reqBpm);
+        check(Math.abs(a.bpmAuto - 120) / 120 < 0.02, label + ': bpmAuto ' + a.bpmAuto + ' (auto-detected)');
+      } else {
+        check(Math.abs(a.bpm - 120) / 120 < 0.02, label + ': bpm ' + a.bpm);
+        check(a.bpmAuto === a.bpm, label + ': bpmAuto === bpm (' + a.bpmAuto + ')');
+      }
+      var P = reqBpm ? 60 / reqBpm : 0.5, ph = ((a.offset - 0.6) % P + P * 1.5) % P - P / 2;
       check(Math.abs(ph) < 0.02, label + ': beat phase error ' + (ph * 1000).toFixed(1) + 'ms');
       check(Math.abs(a.duration - r.bufDuration) < 1e-6, label + ': duration ' + a.duration.toFixed(3));
       var counts = ['easy', 'normal', 'hard', 'expert'].map(function (d) { return a.charts[d].notes.length; });
@@ -155,8 +164,11 @@ function makePages() {
     // worker and fallback paths must produce identical analyses
     var ref = results['src/worker'] && results['src/worker'].json;
     Object.keys(results).forEach(function (k) {
-      if (k !== 'src/worker') check(results[k].json === ref, k + ': identical result to src/worker');
+      if (k !== 'src/worker' && !/\/bpm/.test(k)) check(results[k].json === ref, k + ': identical result to src/worker');
     });
+    var ovW = results['src/worker/bpm240'], ovM = results['src/noWorker/bpm240'];
+    check(!!(ovW && ovM && ovW.json === ovM.json), 'bpm override: worker and fallback paths give identical results');
+    check(!!(ovW && ovW.json !== ref), 'bpm override: result differs from auto-detected analysis');
   } finally {
     await browser.close();
     try { fs.rmSync(pages.dir, { recursive: true, force: true }); } catch (e) { /* ignore */ }
