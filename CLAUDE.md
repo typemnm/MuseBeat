@@ -1,0 +1,56 @@
+# PRISMA BEAT — 작업 인수인계
+
+오리지널 6레인 브라우저 리듬게임. 사용자가 자기 음원 파일을 넣으면 채보를 자동 생성해 플레이한다.
+바닐라 JS + Canvas 2D + Web Audio. 빌드 도구·프레임워크·외부 리소스 없음.
+
+## 반드시 지킬 것
+- **오리지널 유지**: 기존 상용 게임이나 유명 아트워크의 이름·로고·캐릭터·아트·효과음·UI 레이아웃을 복제하지 않는다. 디자인은 `SPEC.md` 4절의 자체 디자인 언어만 따른다. (과거에 "프리즘+빛줄기+무지개" 로고가 유명 앨범 표지와 닮아 육각 보석 모티프로 교체한 이력이 있다. 되돌리지 말 것.)
+- 음원 파일은 저장소에 넣지 않는다. 사용자가 런타임에 직접 추가한다.
+- **ES module 금지**, 클래식 `<script>`만. `file://` 더블클릭과 단일 HTML 인라인 빌드 양쪽에서 동작해야 한다.
+- 모든 JS는 `window.PB = window.PB || {};` + IIFE, 전역은 `PB` 하나. 모듈 간 참조는 호출 시점에만.
+- UI 문구는 한국어.
+- `SPEC.md`가 모듈 간 계약이다. API·데이터 형식을 바꾸면 SPEC.md도 같이 고친다.
+
+## 사용자 작업 방식 선호
+- 코딩은 Opus(effort high 이하) 서브에이전트에 맡기고, 설계·검토는 메인 세션이 한다.
+- 토큰 사용량에 민감하다. 사용자가 멈추라고 하면 실행 중인 에이전트를 즉시 중단한다.
+
+## 구조
+| 영역 | 파일 | 내용 |
+|---|---|---|
+| ENGINE | `js/audio.js` `js/input.js` `js/render.js` `js/game.js` | 오디오 시계·합성 효과음, 입력, 원근 하이웨이 렌더, 판정·점수 |
+| CHARTGEN | `js/chartgen-core.js` `js/chartgen.js` | 온셋 검출·BPM/위상 추정·노트 배치(순수 함수, Node에서 require 가능) / Worker 래퍼 |
+| SHELL | `index.html` `css/style.css` `js/core.js` `js/storage.js` `js/ui.js` `build.js` | 화면 전체, 설정, IndexedDB 라이브러리, 단일 파일 빌드 |
+
+## 명령
+```bash
+node build.js                      # dist/prisma-beat.html 생성 (사용자에게 전달하는 산출물, 커밋함)
+node test/chartgen-test.js         # 채보 생성기 (Node, 합성 음원) 245 checks
+node test/chartgen-browser-test.js # Worker/폴백 경로 (Playwright)
+node test/engine-test.js           # 엔진 (Playwright, 약 100초) 58 checks
+node test/shell-test.js            # UI 흐름, 스텁 기준 76 checks
+node test/shell-test.js --real     # 실제 모듈 전체 통합 65 checks
+```
+Playwright는 전역 설치본을 `require('playwright')`로 쓴다(프로젝트에 설치하지 않음). 스크린샷은 `test/*-shots/`에 생기며 git에서 제외된다. UI를 바꾸면 스크린샷을 직접 열어 확인한다.
+
+## 현재 상태 (v1.0)
+위 테스트 전부 통과. 타이틀 → 곡 추가(자동 채보) → 곡 선택 → 플레이 → 결과 흐름 완성.
+
+### 검증되지 않은 것
+- **실제 음악으로 채보 품질을 확인한 적이 없다.** 모든 수치는 `test/chartgen-synth.js`의 합성 음원 기준. 사용자가 실제 곡을 넣어 보고 피드백을 주기로 했다 → 다음 작업의 최우선 입력.
+- 헤드리스 Chromium에서만 테스트. 실기기 오디오 지연, Firefox/Safari 미확인.
+
+### 알려진 한계 / 다음 작업 후보
+1. 사용자 피드백 기반 채보 생성기 튜닝(박자 밀림, 밀도, 손 배치).
+2. 템포가 급변하는 곡 미지원(고정 템포 격자 가정). BPM 반/배 오인 가능 → 곡 메뉴에 BPM 수동 지정(×2, ÷2, 직접 입력) 후 재생성 기능이 유용할 것.
+3. 스윙·셋잇단이 격자에 뭉개짐.
+4. 빠른 곡 고난도에서 오른손 쏠림(왼손 36~40%), 한 손 연속 최대 4노트.
+5. 대화형 오프셋 보정 도구 없음(설명만 있음).
+6. 채보 편집기 없음. 채보 내보내기/가져오기(JSON) 없음.
+7. Worker 폴백 경로에서 긴 곡은 메인 스레드가 잠깐 멈춤.
+
+### 명세에 없지만 구현된 것(주의)
+- 엔진 시계는 `getOutputTimestamp` 기반(출력 지연 반영). 렌더러 박자선은 `meta.offset`(= `analysis.offset`)을 쓴다.
+- 오토플레이 결과는 기록 저장 안 함. 채보 재생성 시 해당 곡 기록 초기화.
+- 저장소는 `songs`/`audio`/`analysis` 3개 스토어, UI 상태는 `pb.ui` 키.
+- 플릭 키로 탭/홀드 노트를 치면 무시. 재개 후 홀드 0.3초 유예. 탭 숨김 시 자동 일시정지.

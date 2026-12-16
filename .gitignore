@@ -1,0 +1,6 @@
+node_modules/
+test/engine-shots/
+test/shell-shots/
+test/shell-test.html
+test/shell-test-engine.html
+.DS_Store

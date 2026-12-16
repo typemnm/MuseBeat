@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>PRISMA BEAT</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='29' fill='%230b1026' stroke='%234de8ff' stroke-width='2'/%3E%3Cpolygon points='32,12 49.3,22 49.3,42 32,52 14.7,42 14.7,22' fill='%238a7dff' stroke='%23fff' stroke-width='2'/%3E%3Cpolygon points='37,23.3 42,32 37,40.7 27,40.7 22,32 27,23.3' fill='%23bff6ff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<canvas id="bg-canvas" aria-hidden="true"></canvas>
+<div id="bg-glow" aria-hidden="true"></div>
+
+<main id="app">
+  <!-- ================= TITLE ================= -->
+  <section id="screen-title" class="screen" aria-label="타이틀">
+    <div class="title-wrap">
+      <div class="logo" aria-label="PRISMA BEAT">
+        <svg class="logo-gem" viewBox="0 0 200 200" aria-hidden="true">
+          <defs>
+            <radialGradient id="gmTable" cx="0.4" cy="0.35" r="0.8">
+              <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+              <stop offset="0.55" stop-color="#bff6ff" stop-opacity="0.55"/>
+              <stop offset="1" stop-color="#8a7dff" stop-opacity="0.35"/>
+            </radialGradient>
+            <linearGradient id="gmStar" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#ffffff"/>
+              <stop offset="1" stop-color="#c9c2ff"/>
+            </linearGradient>
+          </defs>
+          <g class="gem-rings" fill="none" stroke-width="1.5">
+            <circle class="ring r1" cx="100" cy="100" r="80" stroke="#4de8ff"/>
+            <circle class="ring r2" cx="100" cy="100" r="80" stroke="#ff5fa8"/>
+            <circle class="ring r3" cx="100" cy="100" r="80" stroke="#8a7dff"/>
+            <circle cx="100" cy="100" r="88" stroke="#eef3ff" stroke-opacity="0.18" stroke-dasharray="2 6"/>
+          </g>
+          <g class="gem-body" stroke="#ffffff" stroke-opacity="0.7" stroke-width="1.2" stroke-linejoin="round">
+            <polygon points="100,32 158.89,66 129.44,83" fill="#4de8ff" fill-opacity="0.78"/><polygon points="100,32 129.44,83 100,66" fill="url(#gmStar)" fill-opacity="0.43"/><polygon points="158.89,66 158.89,134 129.44,117" fill="#8a7dff" fill-opacity="0.62"/><polygon points="158.89,66 129.44,117 129.44,83" fill="url(#gmStar)" fill-opacity="0.34"/><polygon points="158.89,134 100,168 100,134" fill="#ff5fa8" fill-opacity="0.48"/><polygon points="158.89,134 100,134 129.44,117" fill="url(#gmStar)" fill-opacity="0.26"/><polygon points="100,168 41.11,134 70.56,117" fill="#ffe45c" fill-opacity="0.40"/><polygon points="100,168 70.56,117 100,134" fill="url(#gmStar)" fill-opacity="0.22"/><polygon points="41.11,134 41.11,66 70.56,83" fill="#7dffb8" fill-opacity="0.52"/><polygon points="41.11,134 70.56,83 70.56,117" fill="url(#gmStar)" fill-opacity="0.29"/><polygon points="41.11,66 100,32 100,66" fill="#4de8ff" fill-opacity="0.70"/><polygon points="41.11,66 100,66 70.56,83" fill="url(#gmStar)" fill-opacity="0.39"/>
+            <polygon points="100,66 129.44,83 129.44,117 100,134 70.56,117 70.56,83" fill="url(#gmTable)"/>
+            <polygon points="100,32 158.89,66 158.89,134 100,168 41.11,134 41.11,66" fill="none" stroke-width="2.4" stroke-opacity="0.95"/>
+          </g>
+          <path class="gem-glint" d="M66 52 l3 9 9 3 -9 3 -3 9 -3 -9 -9 -3 9 -3z" fill="#ffffff"/>
+        </svg>
+        <h1 class="logo-text"><span class="lt-a">PRISMA</span><span class="lt-b">BEAT</span></h1>
+        <p class="logo-sub">밤하늘의 프리즘을 두드리는 6레인 리듬</p>
+      </div>
+      <nav class="title-menu" id="title-menu">
+        <button class="btn btn-big btn-primary" data-nav data-act="play"><span class="btn-ico">▶</span>플레이</button>
+        <button class="btn btn-big" data-nav data-act="add"><span class="btn-ico">＋</span>곡 추가</button>
+        <button class="btn btn-big" data-nav data-act="settings"><span class="btn-ico">⚙</span>설정</button>
+      </nav>
+      <p class="title-hint"><kbd>Enter</kbd> 또는 클릭으로 시작</p>
+    </div>
+    <footer class="title-foot">
+      <span id="title-libcount">라이브러리 불러오는 중…</span>
+      <span>PRISMA BEAT · v1.0</span>
+    </footer>
+  </section>
+
+  <!-- ================= SONG SELECT ================= -->
+  <section id="screen-select" class="screen" aria-label="곡 선택">
+    <header class="topbar">
+      <div class="ribbon"><span>곡 선택</span></div>
+      <span class="topbar-sub" id="select-count"></span>
+      <div class="topbar-actions">
+        <button class="btn btn-sm" id="btn-sort" title="정렬 바꾸기 (Tab)">정렬: 추가순</button>
+        <button class="btn btn-sm" id="btn-add"><span class="btn-ico">＋</span>곡 추가</button>
+        <button class="btn btn-sm" id="btn-settings"><span class="btn-ico">⚙</span>설정</button>
+        <button class="btn btn-sm btn-ghost" id="btn-select-back">뒤로</button>
+      </div>
+    </header>
+    <div class="select-body">
+      <div class="song-list-wrap">
+        <ul class="song-list" id="song-list" role="listbox" aria-label="곡 목록"></ul>
+      </div>
+      <div class="detail glass" id="song-detail">
+        <div class="detail-top">
+          <div class="jacket"><canvas id="detail-jacket" width="320" height="320"></canvas></div>
+          <div class="detail-info">
+            <div class="detail-title" id="detail-title">-</div>
+            <div class="detail-artist" id="detail-artist">-</div>
+            <div class="chips" id="detail-chips"></div>
+          </div>
+        </div>
+        <div class="diff-tabs" id="diff-tabs" role="tablist"></div>
+        <div class="best-box" id="best-box"></div>
+        <div class="detail-actions">
+          <button class="btn btn-primary btn-play" id="btn-play"><span class="btn-ico">▶</span>플레이<kbd>Enter</kbd></button>
+          <button class="btn" id="btn-song-menu">곡 메뉴<kbd>M</kbd></button>
+        </div>
+        <div class="detail-foot" id="detail-foot"></div>
+      </div>
+      <div class="empty-lib glass" id="empty-lib">
+        <div class="gem-icon" aria-hidden="true"></div>
+        <h2>라이브러리가 비어 있어요</h2>
+        <p>MP3 · OGG · WAV · M4A 등 음원 파일을 이 창 아무 곳에나 끌어다 놓거나<br>아래 버튼으로 추가하면 채보가 자동으로 만들어집니다.</p>
+        <button class="btn btn-primary" id="btn-add-empty"><span class="btn-ico">＋</span>곡 추가</button>
+      </div>
+    </div>
+    <footer class="keyhints">
+      <span><kbd>↑</kbd><kbd>↓</kbd> 곡</span>
+      <span><kbd>←</kbd><kbd>→</kbd> 난이도</span>
+      <span><kbd>Enter</kbd> 시작</span>
+      <span><kbd>M</kbd> 곡 메뉴</span>
+      <span><kbd>A</kbd> 곡 추가</span>
+      <span><kbd>Tab</kbd> 정렬</span>
+      <span><kbd>Esc</kbd> 뒤로</span>
+    </footer>
+  </section>
+
+  <!-- ================= PLAY ================= -->
+  <section id="screen-play" class="screen" aria-label="플레이">
+    <div id="play-stage"></div>
+    <div id="play-loading" class="play-loading">
+      <div class="spinner" aria-hidden="true"></div>
+      <div id="play-loading-text">불러오는 중…</div>
+    </div>
+    <div id="pause-menu" class="pause-menu" aria-hidden="true">
+      <div class="pause-panel glass">
+        <div class="ribbon ribbon-center"><span>일시정지</span></div>
+        <div class="pause-song" id="pause-song"></div>
+        <div class="pause-buttons">
+          <button class="btn btn-big btn-primary" data-nav data-act="resume">계속하기</button>
+          <button class="btn btn-big" data-nav data-act="restart">다시 시작</button>
+          <button class="btn btn-big" data-nav data-act="quit">곡 선택으로</button>
+        </div>
+        <p class="pause-hint"><kbd>↑</kbd><kbd>↓</kbd> 이동 · <kbd>Enter</kbd> 선택 · <kbd>Esc</kbd> 계속하기</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= RESULT ================= -->
+  <section id="screen-result" class="screen" aria-label="결과">
+    <header class="topbar">
+      <div class="ribbon"><span>결과</span></div>
+      <span class="topbar-sub" id="result-sub"></span>
+    </header>
+    <div class="result-body">
+      <div class="result-info glass">
+        <div class="jacket"><canvas id="result-jacket" width="320" height="320"></canvas></div>
+        <div class="result-title" id="result-title"></div>
+        <div class="result-artist" id="result-artist"></div>
+        <div class="chips" id="result-chips"></div>
+      </div>
+      <div class="result-main glass">
+        <div class="rank-stage" id="rank-stage">
+          <div class="rank-rays" aria-hidden="true"></div>
+          <div class="rank-letter" id="rank-letter">S</div>
+        </div>
+        <div class="result-score" id="result-score">0,000,000</div>
+        <div class="result-badges" id="result-badges"></div>
+      </div>
+      <div class="result-stats glass">
+        <div class="panel-label">판정 분포</div>
+        <div class="judge-bars" id="judge-bars"></div>
+        <div class="panel-label">플레이 기록</div>
+        <div class="stat-grid" id="stat-grid"></div>
+      </div>
+    </div>
+    <footer class="result-actions">
+      <button class="btn btn-big" data-nav data-act="retry">다시하기<kbd>R</kbd></button>
+      <button class="btn btn-big btn-primary" data-nav data-act="back">곡 선택<kbd>Enter</kbd></button>
+    </footer>
+  </section>
+
+  <!-- ================= SETTINGS ================= -->
+  <section id="screen-settings" class="screen" aria-label="설정">
+    <header class="topbar">
+      <div class="ribbon"><span>설정</span></div>
+      <span class="topbar-sub">변경 사항은 바로 저장됩니다</span>
+      <div class="topbar-actions">
+        <button class="btn btn-sm" data-nav id="btn-settings-reset">기본값으로</button>
+        <button class="btn btn-sm btn-primary" data-nav id="btn-settings-back">돌아가기</button>
+      </div>
+    </header>
+    <div class="settings-body" id="settings-body"></div>
+    <footer class="keyhints">
+      <span><kbd>↑</kbd><kbd>↓</kbd> 항목</span>
+      <span><kbd>←</kbd><kbd>→</kbd> 값 조절 (<kbd>Shift</kbd> 미세)</span>
+      <span><kbd>Enter</kbd> 전환 · 키 변경</span>
+      <span><kbd>Esc</kbd> 돌아가기</span>
+    </footer>
+  </section>
+</main>
+
+<div id="modal-root"></div>
+<div id="drop-zone" aria-hidden="true">
+  <div class="drop-inner">
+    <div class="gem-icon" aria-hidden="true"></div>
+    <div class="drop-title">여기에 놓아 곡 추가</div>
+    <div class="drop-sub">여러 파일을 한 번에 놓을 수 있어요</div>
+  </div>
+</div>
+<div id="toast-root" aria-live="polite"></div>
+<input type="file" id="file-input" multiple hidden accept="audio/*,.mp3,.ogg,.oga,.wav,.m4a,.aac,.flac,.opus,.webm,.weba">
+
+<script src="js/core.js"></script>
+<script src="js/storage.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/input.js"></script>
+<script src="js/render.js"></script>
+<script src="js/game.js"></script>
+<script src="js/chartgen-core.js"></script>
+<script src="js/chartgen.js"></script>
+<script src="js/ui.js"></script>
+</body>
+</html>

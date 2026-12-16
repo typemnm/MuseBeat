@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>PRISMA BEAT — engine harness</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1026; overflow: hidden; }
+  #stage { position: absolute; inset: 0; }
+  #go { position: absolute; z-index: 5; left: 50%; top: 50%; transform: translate(-50%, -50%);
+        font: 700 20px system-ui, sans-serif; padding: 14px 28px; border-radius: 14px; cursor: pointer;
+        color: #eef3ff; background: rgba(77,232,255,0.15); border: 1px solid rgba(238,243,255,0.4); }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv"></canvas></div>
+<button id="go">START HARNESS</button>
+<script src="../js/audio.js"></script>
+<script src="../js/input.js"></script>
+<script src="../js/render.js"></script>
+<script src="../js/game.js"></script>
+<script>
+(function () {
+  'use strict';
+  var H = window.H = { ready: false, game: null, result: null, finishCount: 0, pauseLog: [], clicks: [] };
+
+  // 6레인 손 배치 키
+  var TAP = ['KeyS', 'KeyD', 'KeyF', 'KeyJ', 'KeyK', 'KeyL'];
+  var FLK = ['KeyW', 'KeyE', 'KeyR', 'KeyU', 'KeyI', 'KeyO'];
+  H.TAP = TAP; H.FLK = FLK;
+
+  H.chart = {
+    version: 1, difficulty: 'hard', level: 18,
+    notes: [
+      { t: 2.0, lane: 0, type: 'tap' },
+      { t: 2.5, lane: 1, type: 'tap' },
+      { t: 3.0, lane: 2, type: 'tap' },
+      { t: 3.5, lane: 3, type: 'tap' },
+      { t: 4.0, lane: 4, type: 'flick' },
+      { t: 4.5, lane: 5, type: 'flick' },
+      { t: 5.0, lane: 0, type: 'hold', dur: 1.0 },
+      { t: 5.0, lane: 5, type: 'tap' },
+      { t: 6.5, lane: 2, type: 'hold', dur: 1.0 },
+      { t: 6.5, lane: 3, type: 'hold', dur: 1.0 },
+      { t: 8.0, lane: 1, type: 'tap' },
+      { t: 8.0, lane: 4, type: 'tap' },
+      { t: 8.5, lane: 1, type: 'hold', dur: 0.8 },
+      { t: 9.5, lane: 2, type: 'flick' },
+      { t: 9.5, lane: 3, type: 'flick' },
+      { t: 10.0, lane: 0, type: 'tap' },
+      { t: 10.5, lane: 0, type: 'tap' },
+      { t: 10.65, lane: 0, type: 'tap' },
+      { t: 11.2, lane: 2, type: 'hold', dur: 0.6 }
+    ]
+  };
+
+  function buildClickTrack(ctx) {
+    var sr = ctx.sampleRate, dur = 12.5;
+    var buf = ctx.createBuffer(2, Math.ceil(dur * sr), sr);
+    var L = buf.getChannelData(0), R = buf.getChannelData(1);
+    var times = {};
+    H.chart.notes.forEach(function (n) { times[n.t.toFixed(3)] = n.t; });
+    H.clickTimes = Object.keys(times).map(function (k) { return times[k]; }).sort(function (a, b) { return a - b; });
+    // 클릭
+    H.clickTimes.forEach(function (t) {
+      var i0 = Math.round(t * sr), n = Math.round(0.03 * sr);
+      for (var i = 0; i < n && i0 + i < L.length; i++) {
+        var v = Math.sin(2 * Math.PI * 1500 * i / sr) * Math.exp(-i / (0.006 * sr)) * 0.8;
+        L[i0 + i] += v; R[i0 + i] += v;
+      }
+    });
+    // 은은한 패드 (0.5박 120BPM 메트로놈 대신 저음)
+    for (var j = 0; j < L.length; j++) {
+      var p = Math.sin(2 * Math.PI * 110 * j / sr) * 0.015;
+      L[j] += p; R[j] += p;
+    }
+    return buf;
+  }
+
+  document.getElementById('go').addEventListener('click', function () {
+    PB.Audio.ensure().then(function (ctx) {
+      H.buffer = buildClickTrack(ctx);
+      // 동기 측정용 애널라이저 (음악 버스 탭)
+      var an = ctx.createAnalyser();
+      an.fftSize = 2048;
+      PB.Audio.musicBus.connect(an);
+      H.analyser = an;
+      H.ready = true;
+      document.getElementById('go').style.display = 'none';
+    });
+  });
+
+  H.run = function (over) {
+    over = over || {};
+    if (H.game) { H.game.destroy(); H.game = null; }
+    H.result = null; H.finishCount = 0; H.pauseLog = []; H.clicks = [];
+    var settings = {
+      noteSpeed: 8, audioOffsetMs: 0, musicVolume: 0.8, sfxVolume: 0.7,
+      keysTap: TAP.slice(), keysFlick: FLK.slice(),
+      easyFlick: false, autoplay: false, bgDim: 0.5, hitSound: true
+    };
+    for (var k in over) settings[k] = over[k];
+    PB.Audio.setVolumes({ music: settings.musicVolume, sfx: settings.sfxVolume });
+    H.game = PB.Game.create({
+      canvas: document.getElementById('cv'),
+      audioBuffer: H.buffer,
+      chart: H.chart,
+      meta: { title: 'Glass Lattice (Engine Test)', artist: 'PRISMA BEAT Harness', bpm: 120, difficulty: 'hard', level: 18 },
+      settings: settings,
+      onFinish: function (r) { H.result = r; H.finishCount++; },
+      onPauseChange: function (p) { H.pauseLog.push(p); }
+    });
+    H.game.start();
+    return true;
+  };
+
+  // songTime 기준으로 키 이벤트 예약: [{t, code, type:'down'|'up'}]
+  H.schedule = function (actions) {
+    var q = actions.slice().sort(function (a, b) { return a.t - b.t; });
+    H.fired = [];
+    var mc = new MessageChannel();
+    function tick() {
+      var g = H.game;
+      if (!g || g.state === 'destroyed') return;
+      var now = g.songTime();
+      while (q.length && now >= q[0].t && g.state === 'playing') {
+        var a = q.shift();
+        window.dispatchEvent(new KeyboardEvent(a.type === 'down' ? 'keydown' : 'keyup', { code: a.code, key: a.code, bubbles: true, cancelable: true }));
+        H.fired.push({ t: a.t, at: now, code: a.code, type: a.type });
+      }
+      if (!q.length) return;
+      var wait = q[0].t - now;
+      if (g.state === 'playing' && wait < 0.03) mc.port1.postMessage(0);
+      else setTimeout(tick, 4);
+    }
+    mc.port2.onmessage = tick;
+    tick();
+  };
+
+  // 오디오 출력에서 클릭 온셋 감지 → 오디오 위치(초) 기록
+  H.monitor = function () {
+    var an = H.analyser, ctx = PB.Audio.ctx;
+    var buf = new Float32Array(an.fftSize);
+    var lastPos = -10;
+    function poll() {
+      var g = H.game;
+      if (!g || g.state === 'destroyed' || g.state === 'finished') return;
+      if (g.state === 'playing') {
+        an.getFloatTimeDomainData(buf);
+        var ct = ctx.currentTime;
+        for (var i = 0; i < buf.length; i++) {
+          if (Math.abs(buf[i]) > 0.25) {
+            var x = ct - (buf.length - i) / ctx.sampleRate;   // ctx 시각
+            var pos = x - g.startCtx;                            // 오디오 위치
+            if (pos - lastPos > 0.2) { lastPos = pos; H.clicks.push({ pos: pos, songAtDetect: g.songTime() }); }
+            break;
+          }
+        }
+      }
+      setTimeout(poll, 5);
+    }
+    poll();
+  };
+})();
+</script>
+</body>
+</html>
