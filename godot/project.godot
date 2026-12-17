@@ -1,0 +1,40 @@
+; Engine configuration file.
+; PRISMA BEAT — Godot 4.7 포트. 구조와 모듈 계약은 PORT_SPEC.md를 보세요.
+
+config_version=5
+
+[application]
+
+config/name="PRISMA BEAT"
+config/description="자기 음원으로 채보를 자동 생성해 플레이하는 오리지널 6레인 리듬게임"
+run/main_scene="res://main.tscn"
+config/use_custom_user_dir=true
+config/custom_user_dir_name="prisma-beat"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+boot_splash/bg_color=Color(0.043137256, 0.0627451, 0.14901961, 1)
+boot_splash/show_image=false
+run/low_processor_mode=false
+
+[audio]
+
+driver/output_latency=10
+
+[autoload]
+
+Settings="*res://core/settings.gd"
+Storage="*res://core/storage.gd"
+AudioEngine="*res://audio/audio_engine.gd"
+
+[display]
+
+window/size/viewport_width=1600
+window/size/viewport_height=900
+window/size/resizable=true
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.043137256, 0.0627451, 0.14901961, 1)

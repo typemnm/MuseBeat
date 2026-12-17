@@ -1,0 +1,20 @@
+# Godot 캐시(전역 클래스 캐시 포함). 각자 --import 또는 테스트 러너가 다시 만든다.
+.godot/
+
+# 테스트 산출물
+tests/shots/
+tests/golden/*.f32
+
+# 내보내기 결과
+build/
+export/
+exports/
+dist/
+*.exe
+*.pck
+*.x86_64
+*.app
+*.dmg
+*.zip
+
+*.tmp
