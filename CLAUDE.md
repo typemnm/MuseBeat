@@ -85,6 +85,6 @@ xvfb-run -a godot --path godot --rendering-driver opengl3 --audio-driver Dummy -
 
 ### Godot판에서 검증되지 않은 것 / 다음 작업 후보
 - 실제 음악, 실제 오디오 장치, Windows 실행은 확인하지 못했다(리눅스 xvfb + Dummy 오디오만). 사용자의 실사용 피드백이 최우선.
-- 내보내기(Windows exe)는 프리셋만 있고 빌드 결과물은 만들어 전달한 적이 없다.
+- Windows exe는 리눅스 컨테이너에서 내보내 사용자에게 전달했지만(내보내기 템플릿은 같은 릴리스의 export_templates.tpz), Windows에서 실제로 실행해 보지는 못했다. 같은 프로젝트의 리눅스 내보내기 빌드가 뜨는 것만 확인했다.
 - M4A·FLAC·Opus 미지원(웹판은 지원). 글꼴은 시스템 글꼴에 의존.
 - 화면의 게임 이름은 PRISMA BEAT, 저장소 이름은 MuseBeat. 이름 통일 여부는 사용자 결정 대기.
